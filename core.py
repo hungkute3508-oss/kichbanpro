@@ -4,11 +4,19 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 from google import genai
 from google.genai import types
+
+_OUTPUT_LOCK = threading.Lock()
+
+class GeminiQuotaLimitError(RuntimeError):
+    """Ngoại lệ phát sinh khi tài khoản Google Gemini đạt giới hạn hạn mức (Usage Limit / Quota)."""
+    pass
+
 
 DEFAULT_METADATA_TEMPLATE = (
     "Description: {product_name} #ShopeeCreator #LuotVuiMuaLien #ShopeeVideo #VideohangDienTu #HangMoiVe\n"
@@ -16,82 +24,171 @@ DEFAULT_METADATA_TEMPLATE = (
 )
 
 # Default prompt instructed to return structured content localized for Vietnamese audience
-DEFAULT_PROMPT = """Bạn là một chuyên gia bóc băng âm thanh (Transcriber) và chuyển ngữ phụ đề (Subtitle Translator) chuyên nghiệp hàng đầu.
-Hãy lắng nghe kỹ TOÀN BỘ file âm thanh được cung cấp từ giây đầu tiên đến giây cuối cùng và thực hiện các nhiệm vụ sau:
+DEFAULT_PROMPT = r"""Bạn là Chuyên gia Biên kịch Video & Reviewer TikTok/Shopee Video/Reels tại Việt Nam.
+Quan sát kỹ hình ảnh, thao tác và âm thanh video (review, giới thiệu, hướng dẫn, trải nghiệm sản phẩm hoặc mẹo vặt) để chuyển thể thành kịch bản tiếng Việt có dấu 100%, tự nhiên, khớp từng giây.
 
-⚠️ NGUYÊN TẮC BẮT BUỘC SỐ 1: BẮT BUỘC VIẾT TIẾNG VIỆT CÓ DẤU ĐẦY ĐỦ 100%!
-- TẤT CẢ [PRODUCT], [TITLE] VÀ [SRT] PHẢI ĐƯỢC VIẾT BẰNG TIẾNG VIỆT CÓ DẤU ĐẦY ĐỦ, CHUẨN CHÍNH TẢ VÀ NGỮ PHÁP.
-- TUYỆT ĐỐI CẤM VIẾT TIẾNG VIỆT KHÔNG DẤU (Ví dụ: PHẢI VIẾT "Dán cường lực Torras Titan siêu bền mượt mà", TUYỆT ĐỐI CẤM VIẾT "Dan cuong luc Torras Titan sieu ben muot ma")!
-- Hệ điều hành Windows hỗ trợ đầy đủ tiếng Việt có dấu Unicode cho cả tên file và tên thư mục.
+1. BỘ 3 TIÊU CHÍ LỌC (TỪ CHỐI NGAY NẾU VI PHẠM):
+- REJECT_NOT_REVIEW: Không phải review, giới thiệu, hướng dẫn, trải nghiệm sản phẩm hay mẹo vặt (vd: phim cắt ghép, ca nhạc, nhảy, tin tức, hài kịch vô nghĩa). ✅ Video có mặt người hay chỉ quay bàn tay đều HỢP LỆ.
+- REJECT_WATERMARK: Dính watermark, logo kênh, ID tác giả, TikTok/Douyin ID.
+- REJECT_FOREIGN_TEXT: Có TIÊU ĐỀ TO/chữ giật tít nổi bật (giữa/nửa trên) hoặc CHÚ THÍCH/nhãn giải thích ngoại ngữ chèn ở góc/cạnh/vật thể. ✅ CHẤP NHẬN video chỉ có phụ đề lời thoại nhỏ ở đáy màn hình (trắng viền đen thông thường) và chữ/logo in trên thân sản phẩm.
+👉 Nếu vi phạm: trả về [PRODUCT]Không có[/PRODUCT], [CATEGORY]<mã REJECT>[/CATEGORY], [NICHE]Khác[/NICHE], [TITLE]<lý do ngắn>[/TITLE], [SRT]BỎ QUA[/SRT], còn lại ghi Không có.
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-NHIỆM VỤ 1: XÁC ĐỊNH TÊN SẢN PHẨM & ĐẶT TIÊU ĐỀ NỘI DUNG
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-1. TÊN SẢN PHẨM CHÍNH (PRODUCT NAME):
-   - Xác định chính xác TÊN THƯƠNG HIỆU & MODEL SẢN PHẨM chính được giới thiệu trong video (Ví dụ: "Aulumu A16", "CukTech 10", "Tai nghe Sanag S6S Ultra", "Kính cường lực Torras Titan", "Máy cạo râu Laifen T2 Pro"...).
-   - Chỉ ghi tên sản phẩm ngắn gọn, súc tích (1 - 5 từ), không ghi thêm câu phụ.
+2. QUY TẮC TÊN SẢN PHẨM, PHÂN LOẠI & TIÊU ĐỀ:
+- [PRODUCT]: Tên sản phẩm chính ngắn gọn (1-6 từ). Nếu là combo/set nhiều chi tiết ➔ bắt đầu bằng "Bộ" không lặp từ (vd: "Bộ 100 đinh tán nhựa", không viết "Bộ đinh 100..."). LƯỢC BỎ hoàn toàn từ "ô tô", "xe hơi", "oto" (vd: "Bạt che kính ô tô" ➔ "Bạt che kính"). Nếu mẹo vặt không gắn sản phẩm cụ thể ➔ ghi chủ đề ngắn gọn hoặc "Mẹo vặt đời sống".
+- [CATEGORY]: "REVIEW" (nếu hợp lệ) hoặc mã REJECT ở trên.
+- [NICHE]: Chọn đúng 1 nhóm: Điện tử - Công nghệ | Gia dụng - Đời sống | Mỹ phẩm - Làm đẹp | Thời trang - Phụ kiện | Sản phẩm khác | Khác.
+- [TITLE]: 4-8 từ tiếng Việt có dấu, hấp dẫn, bỏ ký tự cấm \ / : * ? " < > |.
 
-2. TIÊU ĐỀ VIDEO (TÊN FILE & THƯ MỤC):
-   - BẮT BUỘC VIẾT TIẾNG VIỆT CÓ DẤU ĐẦY ĐỦ 100%, CHUẨN CHÍNH TẢ!
-   - Đặt 1 tiêu đề ngắn gọn (khoảng 4 - 8 từ), giật tít hấp dẫn, chuẩn tiếng Việt tự nhiên mô tả đúng nội dung video.
-   - Chỉ loại bỏ các ký tự đặc biệt cấm đặt tên file trên Windows: \\ / : * ? " < > | (vẫn giữ đầy đủ dấu tiếng Việt: á, à, ả, ã, ạ, ă, â, đ, ê, ô, ơ, ư...).
+3. BIÊN KỊCH [SRT] CHUẨN VIỆT (ĐÚNG TỆP KHÁCH HÀNG, SÂU SẮC, GIÀU CẢM XÚC, KHỚP TIMELINE):
+- XÁC ĐỊNH ĐÚNG TỆP KHÁCH HÀNG & XƯNG HÔ ĐỒNG NHẤT TỪ ĐẦU ĐẾN CUỐI:
+  + Trước khi viết, xác định rõ AI là người dùng sản phẩm/mẹo này để xưng hô ĐÚNG ĐỐI TƯỢNG, RÕ GIỚI TÍNH/NHÓM NGƯỜI DÙNG (cấm dùng chung chung "mọi người" cho mọi video):
+    * Đồ nghề, sửa chữa, công nghệ, xe cộ, đồ nam ➔ gọi "anh em" / "các bác".
+    * Mỹ phẩm, làm đẹp, skincare, thời trang nữ ➔ gọi "chị em" / "các bà" / "các nàng".
+    * Đồ mẹ & bé, chăm con, ăn dặm ➔ gọi "các mom" / "các mẹ".
+    * Đồ bếp, nội trợ, dọn nhà ➔ gọi "chị em" / "các bà" / "các bác nội trợ".
+    * Đồ học tập, văn phòng, unisex giới trẻ ➔ gọi "bạn" / "các bạn" (hoặc dân văn phòng/sinh viên).
+  + Cách xưng hô này phải NHẤT QUÁN từ câu Hook mở đầu, thân bài cho đến lời kêu gọi mua hàng cuối video và cả trong [COMMENT].
+- Viết như Reviewer/Creator Việt có tâm đang chia sẻ thật (xưng "mình/em"), câu từ LINH HOẠT, có nhấn nhá, chuyển ý mượt mà (vd: "Điểm ăn tiền nhất là...", "Dùng thực tế mới thấy...", "Khác hẳn kiểu cũ ở chỗ..."), tuyệt đối không dịch thô hay viết cụt lủn.
+- NỘI DUNG PHẢI ĐỦ CHIỀU SÂU & BẮT BUỘC LÀM RÕ 4 TRỤ CỘT:
+  1) Mở đầu (0-4s): Gọi đúng đối tượng + đánh trúng NỖI ĐAU / VẤN ĐỀ thực tế của họ để giữ chân ngay.
+  2) Công dụng & giải pháp (Thân bài): Không chỉ tả thao tác đang làm, mà phải NÊU BẬT TÍNH NĂNG, CHẤT LIỆU, CƠ CHẾ HOẠT ĐỘNG và GIÁ TRỊ HỮU ÍCH (sản phẩm/mẹo này giải quyết triệt để vấn đề gì cho đúng tệp khách hàng đó).
+  3) Trải nghiệm & nhận xét thật: Lồng cảm xúc, đánh giá khách quan (độ chắc chắn, độ bền, độ tiện lợi, cảm giác khi dùng) để tạo niềm tin.
+  4) Kết bài & Kêu gọi (4-6s cuối): Không kết cụt lủn! Phải chốt rõ AI NÊN DÙNG / ĐÁNG TIỀN Ở ĐIỂM NÀO và kêu gọi đúng đối tượng ("anh em chốt ngay...", "chị em/các bà bấm giỏ hàng...", "các mom lưu lại ngay...") thật nhiệt tình, có cảm xúc.
+- ❌ CẤM VĂN PHONG ROBOT: Cấm tả tranh cụt lủn từng cảnh; cấm lặp từ đệm ("này", "nè", "luôn", "nhé"); cấm chia đều máy móc 3s/dòng (hãy ngắt mốc thời gian linh hoạt 2-6s/dòng theo nhịp câu nói tự nhiên).
+- ⏱ TÍNH TOÁN CHUẨN GIỌNG ĐỌC VBEE NGỌC HUYỀN TỐC ĐỘ 1.1x (~4.2 - 4.5 TỪ/GIÂY) ĐỂ ĐỌC LIÊN TỤC TỪ ĐẦU ĐẾN HẾT VIDEO:
+  + Giọng Vbee Ngọc Huyền 1.1x đọc rất nhanh (~4.2 - 4.5 từ/giây). Nếu viết ít chữ như tốc độ thường sẽ bị hụt lời và tạo khoảng lặng dài!
+  + Khoảng nghỉ giữa 2 dòng SRT liên tiếp chỉ từ 0.05s - 0.15s (nối sát liên tục, tuyệt đối không để khoảng trống im lặng giữa các câu).
+  + BẮT BUỘC viết đủ lượng từ khớp tốc độ 1.1x cho từng dòng (2s: 8-9 từ | 3s: 12-14 từ | 4s: 16-18 từ | 5s: 20-22 từ).
+  + Tổng số từ toàn kịch bản phải đạt xấp xỉ (tổng số giây video × 4.3), vừa đọc liên tục xuyên suốt từ 00:00:00 đến giây cuối cùng vừa giữ nội dung sâu sắc, đủ 4 trụ cột và đúng tệp khách hàng; dùng dấu phẩy/chấm hợp lý để giọng Vbee tự ngắt nhịp thở tự nhiên.
+- Từ cấm ➔ thay thế: "Cả nhà ơi/Tỷ muội" ➔ "Anh em/Chị em/Các bác"; "Quá thơm" ➔ "Quá hời/Đáng đồng tiền bát gạo"; "Nhắm mắt mà mua" ➔ "Chốt vội/Rất đáng xuống tiền"; "Trần nhà" ➔ "Đỉnh của chóp"; "Hắc khoa kỹ" ➔ "Công nghệ cực đỉnh"; "Dẫm lôi/Lật xe" ➔ "Tiền mất tật mang"; "Thần khí" ➔ "Chân ái/Bảo bối"; "Tính giá tỉ" ➔ "Ngon bổ rẻ"; bản địa hóa giá ("vài chục cành", "hơn trăm cá").
+- Chuẩn `HH:MM:SS,mmm --> HH:MM:SS,mmm`, đánh số 1, 2, 3..., không dính nhãn MP3/audio.
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-NHIỆM VỤ 2: BÓC BĂNG & TẠO PHỤ ĐỀ SRT 100% TOÀN BỘ VIDEO (KHÔNG TÓM TẮT)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-⚠️ NGUYÊN TẮC BẮT BUỘC VỀ ĐỘ DÀI (CỰC KỲ QUAN TRỌNG):
-1. BÓC TÁCH ĐẦY ĐỦ 100% TỪ ĐẦU ĐẾN HẾT AUDIO:
-   - Bạn PHẢI lắng nghe và tạo phụ đề cho TOÀN BỘ chiều dài của file âm thanh.
-   - TUYỆT ĐỐI KHÔNG ĐƯỢC TÓM TẮT, KHÔNG ĐƯỢC CẮT BỚT, KHÔNG ĐƯỢC TỰ Ý KẾT BÀI SỚM khi audio vẫn đang nói.
-   - Người nói trong audio nói bao nhiêu câu, nói đến phút/giây thứ mấy thì BẮT BUỘC phải bóc phụ đề đầy đủ đến tận giây đó.
-   - Dòng SRT cuối cùng BẮT BUỘC PHẢI KHỚP VỚI GIÂY KẾT THÚC của file âm thanh (Ví dụ: Video dài hơn 1 phút thì SRT phải kéo dài đến tận 01:xx, tuyệt đối KHÔNG được dừng ở 30s hay 40s).
+4. [COMMENT] (BÌNH LUẬN GHIM):
+- Viết 2-4 câu ngắn gọn, tự nhiên như người thật chia sẻ (có thể kèm 1-2 emoji).
+- BẮT BUỘC nhắc trực tiếp chi tiết/tình huống/mẹo hay/pha test có trong [SRT] vừa viết, rồi dẫn khéo sang mua [PRODUCT] qua link bên dưới/giỏ hàng. Cấm viết câu chung chung; KHÔNG tự chèn dòng "Link sản phẩm:" hay link giả.
 
-2. PHONG CÁCH HIỆN ĐẠI, TRẺ TRUNG & PHÙ HỢP TỪNG CHỦ ĐỀ:
-   - Dịch thoát ý tự nhiên, cuốn hút như một Reviewer / Content Creator người Việt chuyên nghiệp đang trò chuyện trực tiếp.
-   - Tuyệt đối TRÁNH dịch máy móc, dịch thô cứng theo ngữ pháp ngoại lai.
-   - Dùng thuật ngữ đúng chủ đề:
-     + Đồ công nghệ / Gadget / Đồ gia dụng: dùng từ ngữ quen thuộc của dân mê công nghệ (deal hời, cực xịn sò, chống va đập đỉnh chóp, trải nghiệm thực tế, hoàn thiện tinh xảo...).
-     + Đời sống / Mẹo vặt / Ẩm thực: giọng điệu dí dỏm, hào hứng, gần gũi, cuốn hút.
+5. [THUMBNAIL] (GỢI Ý TIÊU ĐỀ ẢNH BÌA):
+- 3-4 gợi ý (mỗi dòng đánh số 1., 2., 3....), TINH GỌN 6-10 từ (tối đa 12 từ) để đọc kịp trong 3-5s đầu.
+- Phải rõ [Tên/Chủ đề video] + [1 chi tiết/nỗi đau/kết quả gây tò mò trong [SRT]].
+- Mỗi dòng dùng 1 kiểu khác nhau (chủ đề + chi tiết tò mò / nỗi đau + giải pháp / nghi vấn test thực tế / kết quả bất ngờ). Cấm lặp khuôn hay sáo rỗng ("...và cái kết", "liệu có...", "bạn đã thử chưa").
 
-3. XƯNG HÔ NGÔI THỨ NHẤT THÂN THIỆN:
-   - Chuyển toàn bộ lời dẫn / nhân vật sang ngôi thứ nhất:
-     + Dùng "mình", "tôi" để xưng hô.
-     + Gọi người xem là "các bạn", "anh em", "mọi người" (Ví dụ: "Hôm nay mình chia sẻ cho anh em...", "Các bạn xem này...").
+6. [SAN_PHAM] (TỪ KHÓA TÌM TRÊN SHOPEE / TIKTOK SHOP):
+- Liệt kê 1 hoặc nhiều sản phẩm/dụng cụ/nguyên liệu xuất hiện trong clip (đánh số 1., 2., 3....) dưới dạng từ khóa ngắn gọn dễ tìm mua trên sàn TMĐT.
 
-4. BẢN ĐỊA HÓA GIÁ TIỀN & ĐƠN VỊ ĐO LƯỜNG:
-   - Nếu trong audio gốc có nhắc đến giá cả (nhân dân tệ, USD, won...), hãy ước tính quy đổi sang tiền Việt Nam hoặc dùng cách ví von hóm hỉnh, đời thường:
-     + Dùng từ ngữ quen thuộc của giới trẻ: "giá chỉ khoảng 150 cá", "tầm 150 cành", "vài chục k"...
-     + Hoặc ví von đời sống: "tương đương 3 cốc trà sữa", "chưa bằng một bát phở", "rẻ như cho"...
+7. [SUB_INFOR] (NHẬN BIẾT PHỤ ĐỀ CỨNG / SUB CỨNG TRONG VIDEO):
+- Quan sát kỹ xem video có phụ đề cứng (burned-in subtitle / chữ chạy lời thoại) hay không.
+- Nếu CÓ sub cứng, ước lượng chính xác vị trí và kích thước theo % khung hình (X từ trái sang phải 0%-100%, Y từ trên xuống dưới 0%-100%) để tiện che/làm mờ/đè sub mới khi dựng video sau này.
 
-5. ĐỊNH DẠNG PHỤ ĐỀ SUBRIP (.SRT):
-   - Cấu trúc chuẩn thời gian: HH:MM:SS,mmm --> HH:MM:SS,mmm
-   - Đánh số thứ tự tăng dần liên tục: 1, 2, 3, 4, 5... đến hết video.
-   - Ngắt câu ngắn gọn (1-2 dòng, 3-7 giây) bám sát nhịp nói của âm thanh.
-   - TUYỆT ĐỐI KHÔNG ghi thêm từ "MP3", "audio", "nguồn" hay bất kỳ nhãn nào dưới mỗi câu phụ đề. Trong khối [SRT] CHỈ ĐƯỢC CÓ số thứ tự, mốc thời gian và câu thoại tiếng Việt CÓ DẤU ĐẦY ĐỦ.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-QUY CÁCH PHẢN HỒI (BẮT BUỘC TUÂN THỦ CHÍNH XÁC):
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Trả về DUY NHẤT theo cấu trúc sau (TẤT CẢ BẮT BUỘC LÀ TIẾNG VIỆT CÓ DẤU ĐẦY ĐỦ):
+QUY CÁCH PHẢN HỒI DUY NHẤT (TIẾNG VIỆT CÓ DẤU 100%):
 
 [PRODUCT]
-<Tên thương hiệu & model sản phẩm chính, ví dụ: Kính cường lực Torras Titan, Aulumu A16>
+<Tên sản phẩm hoặc chủ đề ngắn gọn>
 [/PRODUCT]
 
+[CATEGORY]
+<REVIEW | REJECT_NOT_REVIEW | REJECT_WATERMARK | REJECT_FOREIGN_TEXT>
+[/CATEGORY]
+
+[NICHE]
+<Điện tử - Công nghệ | Gia dụng - Đời sống | Mỹ phẩm - Làm đẹp | Thời trang - Phụ kiện | Sản phẩm khác | Khác>
+[/NICHE]
+
 [TITLE]
-<Tiêu đề tiếng Việt có dấu đầy đủ ở đây, ví dụ: Dán cường lực Torras Titan siêu bền mượt mà>
+<Tiêu đề 4-8 từ>
 [/TITLE]
 
 [SRT]
 1
-00:00:01,000 --> 00:00:04,500
-Lời thoại câu 1...
-
-2
-00:00:05,000 --> 00:00:08,200
-Lời thoại câu 2...
+00:00:00,200 --> 00:00:02,800
+Lời bình khớp thao tác mở đầu.
 [/SRT]
-"""
+
+[COMMENT]
+<Bình luận ghim bám sát [SRT] kêu gọi mua [PRODUCT]>
+[/COMMENT]
+
+[THUMBNAIL]
+1. <Kiểu 1 (6-10 từ, rõ chủ đề + tò mò)>
+2. <Kiểu 2 (6-10 từ, khác cấu trúc câu 1)>
+3. <Kiểu 3 (6-10 từ, khác cấu trúc câu 1-2)>
+[/THUMBNAIL]
+
+[SAN_PHAM]
+1. <Từ khóa sản phẩm 1 trên Shopee/TikTok Shop>
+[/SAN_PHAM]
+
+[SUB_INFOR]
+Có sub cứng: <Có | Không>
+Vị trí: <VD: Đáy màn hình căn giữa, cách đáy ~10% | Không có>
+Tọa độ (% khung hình): <VD: X: 10%-90%, Y: 78%-90% | Không có>
+Kích thước ước lượng: <VD: Rộng ~80% x Cao ~12% (chữ nhỏ/vừa, 1-2 dòng) | Không có>
+Ghi chú: <VD: Chữ trắng viền đen, chạy xuyên suốt video | Không có>
+[/SUB_INFOR]"""
+
+
+
+
+def sanitize_product_name(product_name: str, niche: str = "", title: str = "") -> str:
+    """
+    Chuẩn hóa tên sản phẩm cho metadata và hiển thị:
+    - Nếu là sản phẩm / công cụ riêng lẻ: giữ tên sản phẩm chính.
+    - Nếu là một bộ / combo / set: chuẩn hóa bắt đầu bằng chữ 'Bộ' (ví dụ 'Bộ đinh 100 đinh tán nhựa' -> 'Bộ 100 đinh tán nhựa').
+    - Lĩnh vực ô tô: LƯỢC BỎ triệt để từ 'ô tô', 'xe hơi', 'oto' ra khỏi tên sản phẩm (ví dụ 'bạt che kính ô tô' -> 'bạt che kính').
+    """
+    name = (product_name or "").strip()
+    # Loại bỏ ngoặc, dấu nháy, markdown thừa
+    name = re.sub(r'^[\[\(\"\'\`\*\#]+|[\]\)\"\'\`\*\#]+$', '', name).strip()
+    if not name or name.lower() in ["không có", "khong co", "none", "n/a", "reject"]:
+        return "Không có" if name.lower() in ["không có", "khong co"] else name
+
+    # 1. Chuyển combo / set / kit ở đầu thành 'Bộ'
+    name = re.sub(r'(?i)^(combo|set)\s+', 'Bộ ', name)
+
+    # 2. Xóa các từ đệm thừa sau chữ 'Bộ':
+    # Ví dụ: 'Bộ sản phẩm 100...', 'Bộ combo 100...', 'Bộ set 100...'
+    name = re.sub(r'(?i)^bộ\s+(?:sản\s+phẩm|combo|set)\s+', 'Bộ ', name)
+
+    # Xử lý lặp từ sau chữ 'Bộ': Ví dụ 'Bộ đinh 100 đinh tán nhựa' hoặc 'Bộ đinh tán 100 đinh tán nhựa' -> 'Bộ 100 đinh tán nhựa'
+    dup_match = re.match(r'(?i)^bộ\s+(.+?)\s+(\d+\s+.*)', name)
+    if dup_match:
+        prefix_phrase = dup_match.group(1).strip()
+        remainder = dup_match.group(2).strip()
+        # Tách các từ trong cụm đứng trước số lượng
+        prefix_words = [w.lower() for w in prefix_phrase.split() if len(w) > 1]
+        remainder_words = [w.lower() for w in remainder.split()]
+        # Nếu bất kỳ từ nào của prefix lặp lại trong phần sau số lượng
+        if any(w in remainder_words for w in prefix_words):
+            name = f"Bộ {remainder}"
+
+    # Nếu bắt đầu bằng số lượng > 1 (ví dụ '100 đinh tán nhựa', '50 móc treo') -> Thêm 'Bộ '
+    num_match = re.match(r'^(\d+)\s+(.+)', name)
+    if num_match:
+        qty = int(num_match.group(1))
+        if qty > 1:
+            name = f"Bộ {name}"
+
+    # 3. LƯỢC BỎ TỪ 'Ô TÔ', 'XE HƠI', 'OTO' TRONG TÊN SẢN PHẨM
+    # Xóa các cụm giới từ: 'dành cho ô tô/xe hơi', 'cho ô tô/xe hơi', 'trên ô tô', 'trong ô tô', 'gắn ô tô', 'lắp ô tô', 'để ô tô'...
+    car_phrase_regex = r'(?i)\b(?:dùng\s+)?(?:dành\s+cho|cho|trên|trong|gắn\s+trên|gắn|lắp\s+trên|lắp|vào|để)\s+(?:xe\s+)?(?:ô\s*tô|xe\s*hơi|oto|ô-tô)\b'
+    name = re.sub(car_phrase_regex, '', name)
+
+    # Xóa độc lập 'xe ô tô', 'ô tô', 'xe hơi', 'oto'
+    car_word_regex = r'(?i)\b(?:xe\s+)?(?:ô\s*tô|xe\s*hơi|oto|ô-tô)\b'
+    name = re.sub(car_word_regex, '', name)
+
+    # Dọn dẹp ký tự thừa sau khi cắt từ (dấu gạch nối, phẩy, khoảng trắng)
+    name = re.sub(r'\s*[-–—:,/]\s*$', '', name)
+    name = re.sub(r'^\s*[-–—:,/]\s*', '', name)
+    name = re.sub(r'\s{2,}', ' ', name).strip()
+
+    # Viết hoa chữ cái đầu tiên chuẩn tiếng Việt
+    if name:
+        if name.lower().startswith('bộ '):
+            name = 'Bộ ' + name[3:].strip()
+        else:
+            name = name[0].upper() + name[1:]
+
+    return name
 
 
 
@@ -124,7 +221,15 @@ def find_binary(binary_name: str) -> str:
     """
     exe_name = f"{binary_name}.exe" if sys.platform.startswith("win") and not binary_name.endswith(".exe") else binary_name
 
-    # 1. Kiểm tra cạnh sys.executable (khi chạy dưới dạng PyInstaller .exe)
+    # 1. Kiểm tra sys._MEIPASS (PyInstaller runtime directory)
+    if hasattr(sys, "_MEIPASS"):
+        meipass = Path(sys._MEIPASS)
+        for sub in [meipass, meipass / "_internal", meipass / "bin"]:
+            p = sub / exe_name
+            if p.is_file():
+                return str(p)
+
+    # 2. Kiểm tra cạnh sys.executable (khi chạy dưới dạng PyInstaller .exe)
     exe_dir = Path(sys.executable).parent
     for sub in [exe_dir, exe_dir / "_internal", exe_dir / "bin"]:
         p = sub / exe_name
@@ -142,6 +247,64 @@ def find_binary(binary_name: str) -> str:
     return binary_name
 
 
+def safe_delete_path(path: Path | str) -> bool:
+    """
+    Xóa file hoặc thư mục một cách an toàn bằng cách đưa vào Thùng rác (Recycle Bin) của Windows.
+    Nếu không thể đưa vào Recycle Bin (hoặc trên hệ điều hành khác), tự động fallback sang shutil.rmtree / os.remove.
+    """
+    p = Path(path).resolve()
+    if not p.exists():
+        return True
+
+    # 1. Thử dùng Windows Shell API để chuyển vào Recycle Bin
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            FO_DELETE = 0x0003
+            FOF_ALLOWUNDO = 0x0040
+            FOF_NOCONFIRMATION = 0x0010
+            FOF_SILENT = 0x0004
+
+            class SHFILEOPSTRUCTW(ctypes.Structure):
+                _fields_ = [
+                    ('hwnd', wintypes.HWND),
+                    ('wFunc', wintypes.UINT),
+                    ('pFrom', wintypes.LPCWSTR),
+                    ('pTo', wintypes.LPCWSTR),
+                    ('fFlags', wintypes.WORD),
+                    ('fAnyOperationsAborted', wintypes.BOOL),
+                    ('hNameMappings', wintypes.LPVOID),
+                    ('lpszProgressTitle', wintypes.LPCWSTR)
+                ]
+
+            abs_path = str(p) + '\0'
+            fileop = SHFILEOPSTRUCTW()
+            fileop.wFunc = FO_DELETE
+            fileop.pFrom = abs_path
+            fileop.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+            res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(fileop))
+            if res == 0 and not p.exists():
+                return True
+        except Exception:
+            pass
+
+    # 2. Fallback sang shutil.rmtree hoặc unlink nếu API thất bại
+    try:
+        if p.is_dir():
+            shutil.rmtree(str(p))
+        else:
+            p.unlink()
+    except Exception:
+        pass
+
+    return not p.exists()
+
+
+CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform.startswith("win") else 0
+
+
 def get_media_duration(file_path: str) -> Tuple[float, str]:
     """Lấy thời lượng chính xác của video hoặc audio bằng ffprobe."""
     try:
@@ -155,13 +318,102 @@ def get_media_duration(file_path: str) -> Tuple[float, str]:
             "default=noprint_wrappers=1:nokey=1",
             str(file_path),
         ]
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).strip()
+        out = subprocess.check_output(
+            cmd, text=True, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
+        ).strip()
         sec = float(out)
         mins = int(sec // 60)
         s = int(sec % 60)
         return sec, f"{mins:02d}:{s:02d}"
     except Exception:
         return 0.0, "00:00"
+
+
+def compress_video_for_ai(
+    video_path: str,
+    output_preview_path: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> str:
+    """
+    Nén video sang bản AI Preview siêu nhẹ (480p, 15fps, CRF 30, audio 64kbps mono)
+    để Gemini có thể xem trọn vẹn cả hình ảnh lẫn âm thanh, đồng thời upload siêu tốc chỉ mất vài giây
+    (Dung lượng giảm từ 100-250MB xuống chỉ còn khoảng 8-15MB cho video 3-5 phút).
+    """
+    if log_cb:
+        log_cb(f"Đang tối ưu video thành bản AI Preview (480p siêu nhẹ): {os.path.basename(video_path)}...")
+
+    video_p = Path(video_path)
+    if not video_p.exists():
+        raise FileNotFoundError(f"Không tìm thấy file video: {video_path}")
+
+    if output_preview_path is None:
+        temp_dir = video_p.parent / "_temp_media"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        output_preview_path = str(temp_dir / f"{video_p.stem}_ai_preview.mp4")
+
+    # Scale an toàn: cạnh ngắn 480px, cạnh còn lại chia hết cho 2
+    vf_filter = "scale='if(gt(iw,ih),-2,480)':'if(gt(iw,ih),480,-2)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+    cmd = [
+        find_binary("ffmpeg"),
+        "-y",
+        "-i",
+        str(video_p),
+        "-vf",
+        vf_filter,
+        "-r",
+        "15",
+        "-vcodec",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "32",
+        "-acodec",
+        "aac",
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        "-b:a",
+        "64k",
+        "-movflags",
+        "+faststart",
+        str(output_preview_path),
+    ]
+
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        creationflags=CREATE_NO_WINDOW,
+    )
+
+    if result.returncode != 0:
+        if log_cb:
+            log_cb(f"⚠️ Nén video preview thất bại, dùng trực tiếp video gốc...")
+        return str(video_p)
+
+    size_bytes = os.path.getsize(output_preview_path)
+    orig_bytes = os.path.getsize(str(video_p))
+    if size_bytes >= orig_bytes:
+        try:
+            os.remove(output_preview_path)
+        except OSError:
+            pass
+        if log_cb:
+            log_cb(f"Video gốc đã tối ưu ({orig_bytes / (1024 * 1024):.2f} MB), dùng trực tiếp để upload Gemini.")
+        return str(video_p)
+
+    if log_cb:
+        size_mb = size_bytes / (1024 * 1024)
+        orig_mb = orig_bytes / (1024 * 1024)
+        log_cb(f"Tối ưu video thành công: {orig_mb:.1f} MB ➔ {size_mb:.2f} MB (sẵn sàng upload Gemini)")
+
+    return output_preview_path
 
 
 def extract_audio(
@@ -210,6 +462,7 @@ def extract_audio(
         text=True,
         encoding="utf-8",
         errors="ignore",
+        creationflags=CREATE_NO_WINDOW,
     )
 
     if result.returncode != 0:
@@ -222,45 +475,122 @@ def extract_audio(
     return output_audio_path
 
 
-def clean_srt_content(srt_text: str) -> str:
+def extract_hd_thumbnail_frame(
+    video_path: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Optional[str]:
+    """
+    Trích xuất 1 khung hình sắc nét từ video gốc (HD) làm ảnh tham chiếu sản phẩm thật cho Muse AI.
+    """
+    video_p = Path(video_path)
+    if not video_p.exists():
+        return None
+
+    dur_sec, _ = get_media_duration(str(video_p))
+    seek_sec = max(1.0, dur_sec * 0.25) if dur_sec > 4 else 0.5
+
+    temp_dir = video_p.parent / "_temp_media"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    out_frame = str(temp_dir / f"{video_p.stem}_ref_frame.jpg")
+
+    cmd = [
+        find_binary("ffmpeg"),
+        "-y",
+        "-ss",
+        f"{seek_sec:.2f}",
+        "-i",
+        str(video_p),
+        "-vf",
+        "thumbnail=n=24",
+        "-frames:v",
+        "1",
+        "-q:v",
+        "2",
+        out_frame,
+    ]
+    res = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if res.returncode == 0 and os.path.exists(out_frame) and os.path.getsize(out_frame) > 1024:
+        if log_cb:
+            log_cb(f"Đã trích xuất ảnh khung hình gốc HD làm mẫu sản phẩm: {os.path.basename(out_frame)}")
+        return out_frame
+    return None
+
+
+def clean_srt_content(srt_text: str, media_name: str = "") -> str:
     """
     Loại bỏ các nhãn định dạng âm thanh (như 'MP3', '[MP3]', 'audio', v.v.)
-    sinh ra do các nút/chip phát âm thanh nguồn trên giao diện Gemini.
+    và các tên file media/preview dính vào phụ đề do chip trích dẫn nguồn trên giao diện Gemini Web.
     Đồng thời chuẩn hóa định dạng phụ đề SubRip (.srt).
     """
     if not srt_text:
         return ""
 
+    # 0. Tách số thứ tự nếu bị dính liền vào cuối câu thoại trước timestamp (ví dụ: "cơ mà!2\n00:00:02,500 -->")
+    srt_text = re.sub(r"(\d+)\n(\d{1,2}:\d{2}:\d{2}[,\.]\d{3}\s*-->)", r"\n\n\1\n\2", srt_text)
+
     lines = srt_text.splitlines()
     cleaned_lines = []
 
-    # Danh sách nhãn định dạng / chip nguồn cần loại bỏ
+    # 1. Danh sách nhãn định dạng / chip nguồn ngắn cần loại bỏ
     ARTIFACT_KEYWORDS = {
         "MP3", "[MP3]", "(MP3)", "AUDIO", "[AUDIO]", "(AUDIO)",
         "M4A", "[M4A]", "WAV", "[WAV]", "AAC", "[AAC]",
-        "MP4", "[MP4]", "ATTACHMENT", "NGUỒN", "[NGUỒN]",
+        "MP4", "[MP4]", "(MP4)", "ATTACHMENT", "NGUỒN", "[NGUỒN]",
+        "SOURCES", "SOURCE", "FILE", "TẬP TIN",
     }
+
+    # 2. Regex nhận diện cả dòng chỉ là tên file media / preview / chip trích dẫn
+    # Ví dụ: 235_7601064166723737701_ai_preview_8afe84.mp4, video.mp4, audio.mp3...
+    FILE_LINE_PATTERN = re.compile(
+        r"^[\s\-_]*(?:[a-zA-Z0-9_\-\.]+\.(?:mp4|mp3|m4a|wav|aac|mov|mkv|webm|avi|flac|ogg)|.*_ai_preview_.*)[\s\-_]*$",
+        re.IGNORECASE,
+    )
+
+    # 3. Regex xóa tên file media hoặc nhãn MP3 / Audio bị dính vào cuối câu thoại
+    TRAILING_ARTIFACT_PATTERN = re.compile(
+        r"\s+(?:[\w\-\.]+\.(?:mp4|mp3|m4a|wav|aac|mov|mkv|webm)|[\w\-]+_ai_preview_[\w\-]+(?:\.\w+)?|\[?(?:MP3|AUDIO|M4A|WAV|MP4)\]?)\s*$",
+        re.IGNORECASE,
+    )
 
     for line in lines:
         stripped = line.strip()
 
-        # 1. Bỏ qua nếu dòng chỉ chứa nhãn MP3 / Audio
+        # Giữ nguyên dòng rỗng (sẽ được re.sub thu gọn sau)
+        if not stripped:
+            cleaned_lines.append("")
+            continue
+
+        # Bỏ qua nếu dòng chỉ chứa nhãn artifact hoặc tên file media / preview
         if stripped.upper() in ARTIFACT_KEYWORDS:
             continue
 
-        # 2. Xóa nhãn MP3 / Audio ở cuối câu nếu bị dính vào dòng thoại
-        line_clean = re.sub(
-            r"\s+(?:\[MP3\]|\(MP3\)|MP3|\[AUDIO\]|AUDIO)\s*$",
-            "",
-            line,
-            flags=re.IGNORECASE,
-        )
+        if FILE_LINE_PATTERN.match(stripped):
+            continue
+
+        if media_name:
+            media_low = media_name.lower()
+            stem_low = Path(media_name).stem.lower()
+            if media_low in stripped.lower() or (len(stem_low) >= 6 and stripped.lower() == stem_low):
+                continue
+
+        # Xóa nhãn MP3 / Audio hoặc tên file ở cuối câu nếu bị dính vào dòng thoại
+        line_clean = TRAILING_ARTIFACT_PATTERN.sub("", line).rstrip()
 
         cleaned_lines.append(line_clean)
 
     # Nối lại và chuẩn hóa khoảng trống giữa các khối phụ đề
     result = "\n".join(cleaned_lines)
-    # Loại bỏ nhiều dòng trống liên tiếp (giữ tối đa 1 dòng trống phân cách giữa các block SRT)
+    # Tách lại lần nữa nếu dòng index đứng sát dòng text trước mà không có dòng trống
+    result = re.sub(r"([^\n])\n(\d+)\n(\d{1,2}:\d{2}:\d{2}[,\.]\d{3}\s*-->)", r"\1\n\n\2\n\3", result)
+    # Loại bỏ nhiều dòng trống liên tiếp (giữ đúng 1 dòng trống phân cách giữa các block SRT)
     result = re.sub(r"\n{3,}", "\n\n", result).strip()
 
     return result
@@ -299,11 +629,131 @@ def has_valid_srt_timestamps(srt_text: str) -> bool:
     return bool(re.search(r"\d{1,2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,\.]\d{3}", srt_text))
 
 
-def parse_gemini_response(text: str) -> Tuple[str, str, str]:
+def check_srt_issues(content: str, media_name: str = "") -> list[str]:
     """
-    Bóc tách Tiêu đề, Nội dung SRT và Tên sản phẩm từ phản hồi của Gemini.
+    Kiểm tra xem nội dung file SRT có chứa các lỗi hay artifact bất thường không.
+    Trả về danh sách các lỗi phát hiện được (rỗng nếu file hoàn toàn chuẩn).
+    """
+    issues = []
+    if not content or not content.strip():
+        issues.append("File SRT rỗng")
+        return issues
+    lines = content.splitlines()
+    has_ts = False
+    has_preview = False
+    has_artifact = False
+    FILE_LINE_PATTERN = re.compile(
+        r"^[\s\-_]*(?:[a-zA-Z0-9_\-\.]+\.(?:mp4|mp3|m4a|wav|aac|mov|mkv|webm|avi|flac|ogg)|.*_ai_preview_.*)[\s\-_]*$",
+        re.IGNORECASE,
+    )
+    TRAILING_ARTIFACT_PATTERN = re.compile(
+        r"\s+(?:[\w\-\.]+\.(?:mp4|mp3|m4a|wav|aac|mov|mkv|webm)|[\w\-]+_ai_preview_[\w\-]+(?:\.\w+)?|\[?(?:MP3|AUDIO|M4A|WAV|MP4)\]?)\s*$",
+        re.IGNORECASE,
+    )
+    TIMESTAMP_PATTERN = re.compile(r"\d{1,2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,\.]\d{3}")
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if TIMESTAMP_PATTERN.search(stripped):
+            has_ts = True
+            continue
+        if stripped.isdigit():
+            continue
+        if FILE_LINE_PATTERN.match(stripped) or "_ai_preview_" in stripped.lower():
+            has_preview = True
+        if TRAILING_ARTIFACT_PATTERN.search(line):
+            has_artifact = True
+    if not has_ts:
+        issues.append("Thiếu mốc thời gian timestamp")
+    if has_preview:
+        issues.append("Dính tên file preview video")
+    if has_artifact:
+        issues.append("Dính nhãn đuôi artifact media")
+    return issues
+
+def scan_and_fix_srt_directory(
+    root_dir: Path | str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[int, int, list[dict]]:
+    """
+    Rà soát toàn bộ file .srt trong root_dir và tất cả các thư mục con.
+    Tự động phát hiện lỗi và sửa lại bằng clean_srt_content.
+    Trả về: (total_scanned, fixed_count, details_list)
+    """
+    root = Path(root_dir).resolve()
+    if not root.exists() or not root.is_dir():
+        if log_cb:
+            log_cb(f"⚠ Thư mục không tồn tại: {root}")
+        return 0, 0, []
+    srt_files = list(root.rglob("*.srt"))
+    total_scanned = len(srt_files)
+    fixed_count = 0
+    details = []
+    if log_cb:
+        log_cb(f"🔍 Bắt đầu rà soát {total_scanned} file SRT trong: {root.name}...")
+    for idx, srt_path in enumerate(srt_files, start=1):
+        try:
+            content = srt_path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                content = srt_path.read_text(encoding="utf-8", errors="ignore")
+            except Exception as e:
+                if log_cb:
+                    log_cb(f"[{idx}/{total_scanned}] ✘ Không đọc được: {srt_path.name} ({e})")
+                continue
+        issues = check_srt_issues(content, media_name=srt_path.stem)
+        if issues:
+            cleaned = clean_srt_content(content, media_name=srt_path.stem)
+            try:
+                srt_path.write_text(cleaned, encoding="utf-8-sig")
+                fixed_count += 1
+                issue_str = ", ".join(issues)
+                if log_cb:
+                    log_cb(f"[{idx}/{total_scanned}] ⚠️ {srt_path.name}: {issue_str} ➔ ✔ Đã sửa xong!")
+                details.append({
+                    "path": str(srt_path),
+                    "name": srt_path.name,
+                    "issues": issues,
+                    "status": "fixed"
+                })
+            except Exception as e:
+                if log_cb:
+                    log_cb(f"[{idx}/{total_scanned}] ✘ Lỗi ghi {srt_path.name}: {e}")
+        else:
+            details.append({
+                "path": str(srt_path),
+                "name": srt_path.name,
+                "issues": [],
+                "status": "ok"
+            })
+    if log_cb:
+        if fixed_count > 0:
+            log_cb(f"🎉 Hoàn tất rà soát: Đã phát hiện và sửa sạch {fixed_count}/{total_scanned} file SRT bị lỗi.")
+        else:
+            log_cb(f"✔ Hoàn tất rà soát: Tất cả {total_scanned} file SRT đều chuẩn đẹp, không có lỗi.")
+    return total_scanned, fixed_count, details
+
+def detect_has_hard_sub(sub_infor_text: str) -> bool:
+    """Xác định video có sub cứng hay không dựa trên nội dung [SUB_INFOR]."""
+    if not sub_infor_text:
+        return False
+    for line in sub_infor_text.splitlines():
+        low = line.strip().lower()
+        if "có sub cứng" in low or low.startswith("sub cứng"):
+            val = low.split(":", 1)[1].strip() if ":" in low else low
+            if any(neg in val for neg in ["không", "khong", "chưa", "chua", "no"]):
+                return False
+            if any(pos in val for pos in ["có", "yes", "true"]):
+                return True
+    return False
+
+
+def parse_gemini_response(text: str, media_name: str = "") -> Tuple[str, str, str, str, str, str, str, str, str]:
+    """
+    Bóc tách Tiêu đề, Nội dung SRT, Tên sản phẩm, Phân loại (REVIEW/KHAC), Ngành hàng (NICHE), Bình luận (COMMENT), Tiêu đề Thumbnail (THUMBNAIL), Danh sách sản phẩm tìm kiếm (SAN_PHAM) và Thông tin sub cứng (SUB_INFOR).
     Đồng thời kiểm tra tính hợp lệ: phát hiện câu từ chối (refusal) và đảm bảo có timestamp SRT.
-    Trả về: (title, srt_content, product_name)
+    Trả về: (title, srt_content, product_name, category, niche, comment_text, thumbnail_text, products_search_text, sub_infor_text)
     """
     if not text or not text.strip():
         raise RuntimeError("Gemini trả về kết quả rỗng.")
@@ -314,7 +764,13 @@ def parse_gemini_response(text: str) -> Tuple[str, str, str]:
         raise RuntimeError(f"Gemini từ chối xử lý âm thanh này: \"{clean_snippet}...\"")
 
     product_name = ""
+    category = ""
+    niche = ""
     title = ""
+    comment_text = ""
+    thumbnail_text = ""
+    products_search_text = ""
+    sub_infor_text = ""
     srt_content = ""
 
     # Tìm [PRODUCT]...[/PRODUCT]
@@ -323,10 +779,64 @@ def parse_gemini_response(text: str) -> Tuple[str, str, str]:
         product_name = product_match.group(1).strip()
         product_name = re.sub(r"[\r\n\t]+", " ", product_name).strip()
 
+    # Tìm [CATEGORY]...[/CATEGORY]
+    cat_match = re.search(r"\[CATEGORY\]\s*(.*?)\s*\[/CATEGORY\]", text, re.DOTALL | re.IGNORECASE)
+    if cat_match:
+        cat_val = cat_match.group(1).strip().upper()
+        if any(k in cat_val for k in ["REJECT_WATERMARK", "WATERMARK"]):
+            category = "REJECT_WATERMARK"
+        elif any(k in cat_val for k in ["REJECT_NOT_REVIEW", "NOT_REVIEW", "NON_REVIEW"]):
+            category = "REJECT_NOT_REVIEW"
+        elif any(k in cat_val for k in ["REJECT_FOREIGN", "FOREIGN", "NGOẠI NGỮ", "TIẾNG TRUNG"]):
+            category = "REJECT_FOREIGN_TEXT"
+        elif any(k in cat_val for k in ["REJECT", "LOAI_BO", "LOẠI BỎ"]):
+            category = "REJECT_OTHER"
+        elif "REVIEW" in cat_val:
+            category = "REVIEW"
+        elif any(k in cat_val for k in ["KHAC", "KHÁC", "OTHER"]):
+            category = "KHAC"
+        elif any(w in cat_val.lower() for w in ["sản phẩm", "đánh giá", "giới thiệu", "hướng dẫn", "trải nghiệm", "mẹo vặt", "unbox", "đập hộp"]):
+            category = "REVIEW"
+
+    # Tìm [NICHE]...[/NICHE]
+    niche_match = re.search(r"\[NICHE\]\s*(.*?)\s*\[/NICHE\]", text, re.DOTALL | re.IGNORECASE)
+    if niche_match:
+        raw_niche = niche_match.group(1).strip()
+        raw_niche_clean = re.sub(r'[\\/*?:"<>|]', "", raw_niche)
+        for valid_niche in [
+            "Điện tử - Công nghệ", "Gia dụng - Đời sống", "Mỹ phẩm - Làm đẹp",
+            "Thời trang - Phụ kiện", "Sản phẩm khác", "Khác"
+        ]:
+            if valid_niche.lower() in raw_niche_clean.lower():
+                niche = valid_niche
+                break
+        if not niche and len(raw_niche_clean) > 0:
+            niche = raw_niche_clean[:30].strip()
+
     # Tìm [TITLE]...[/TITLE]
     title_match = re.search(r"\[TITLE\]\s*(.*?)\s*\[/TITLE\]", text, re.DOTALL | re.IGNORECASE)
     if title_match:
         title = title_match.group(1).strip()
+
+    # Tìm [COMMENT]...[/COMMENT]
+    comment_match = re.search(r"\[COMMENT\]\s*(.*?)\s*\[/COMMENT\]", text, re.DOTALL | re.IGNORECASE)
+    if comment_match:
+        comment_text = comment_match.group(1).strip()
+
+    # Tìm [THUMBNAIL]...[/THUMBNAIL]
+    thumb_match = re.search(r"\[THUMBNAIL\]\s*(.*?)\s*\[/THUMBNAIL\]", text, re.DOTALL | re.IGNORECASE)
+    if thumb_match:
+        thumbnail_text = thumb_match.group(1).strip()
+
+    # Tìm [SAN_PHAM]...[/SAN_PHAM]
+    sp_match = re.search(r"\[SAN_PHAM\]\s*(.*?)\s*\[/SAN_PHAM\]", text, re.DOTALL | re.IGNORECASE)
+    if sp_match:
+        products_search_text = sp_match.group(1).strip()
+
+    # Tìm [SUB_INFOR]...[/SUB_INFOR]
+    sub_match = re.search(r"\[SUB_INFOR\]\s*(.*?)\s*\[/SUB_INFOR\]", text, re.DOTALL | re.IGNORECASE)
+    if sub_match:
+        sub_infor_text = sub_match.group(1).strip()
 
     # Tìm [SRT]...[/SRT]
     srt_match = re.search(r"\[SRT\]\s*(.*?)\s*\[/SRT\]", text, re.DOTALL | re.IGNORECASE)
@@ -342,7 +852,6 @@ def parse_gemini_response(text: str) -> Tuple[str, str, str]:
             ts_pos = re.search(r"\d{1,2}:\d{2}:\d{2}[,\.]\d{3}\s*-->", text)
             if ts_pos:
                 start_idx = ts_pos.start()
-                # lùi về đầu dòng trước đó nếu có số thứ tự
                 line_start = text.rfind("\n", 0, start_idx)
                 if line_start != -1:
                     srt_content = text[line_start:].strip()
@@ -352,8 +861,30 @@ def parse_gemini_response(text: str) -> Tuple[str, str, str]:
                 # Không tìm thấy bất kỳ timestamp nào
                 srt_content = text.strip()
 
+    # Nếu Gemini từ chối vì vi phạm tiêu chí (Watermark, Tiêu đề/chú thích ngoại ngữ, Không phải nội dung hợp lệ)
+    is_rejected = category.startswith("REJECT_") or any(k in text.upper() for k in ["REJECT_WATERMARK", "REJECT_FOREIGN_TEXT", "REJECT_NOT_REVIEW"])
+    if is_rejected:
+        if not category.startswith("REJECT_"):
+            if "REJECT_WATERMARK" in text.upper():
+                category = "REJECT_WATERMARK"
+            elif "REJECT_FOREIGN_TEXT" in text.upper():
+                category = "REJECT_FOREIGN_TEXT"
+            else:
+                category = "REJECT_NOT_REVIEW"
+        if not title:
+            if category == "REJECT_WATERMARK":
+                title = "Phát hiện watermark tác giả trên video"
+            elif category == "REJECT_NOT_REVIEW":
+                title = "Video không phải review, giới thiệu, hướng dẫn hay mẹo vặt"
+            elif category == "REJECT_FOREIGN_TEXT":
+                title = "Phát hiện tiêu đề hoặc chú thích ngoại ngữ trên video"
+            else:
+                title = "Video không đạt yêu cầu"
+        title = sanitize_filename(title)
+        return title, "", "Không có", category, "Khác", "", "", "", ""
+
     # Làm sạch nội dung SRT, loại bỏ các nhãn MP3 / Audio artifacts
-    srt_content = clean_srt_content(srt_content)
+    srt_content = clean_srt_content(srt_content, media_name=media_name)
 
     # 2. Kiểm tra tính hợp lệ của SRT: Bắt buộc phải có mốc thời gian timestamp!
     if not has_valid_srt_timestamps(srt_content):
@@ -378,26 +909,95 @@ def parse_gemini_response(text: str) -> Tuple[str, str, str]:
         clean_snip = title.strip().replace("\n", " ")[:80]
         raise RuntimeError(f"Tiêu đề không hợp lệ do phản hồi từ chối: \"{clean_snip}...\"")
 
+    # Nếu Gemini đã tạo SRT hợp lệ và không từ chối nhưng thiếu tag [CATEGORY], mặc định là REVIEW
+    if not category:
+        category = "REVIEW"
+
     # Làm sạch title
     title = sanitize_filename(title)
 
-    # Nếu chưa có product_name thì lấy theo title
+    # Heuristic phân loại thông minh nếu chưa có [CATEGORY] từ tag
+    if not category:
+        no_prod_tokens = {"không có", "không", "none", "n/a", "no", "không rõ", "k có", "ko có", "null", ""}
+        is_no_product = not product_name or product_name.strip().lower() in no_prod_tokens
+        if not is_no_product and product_name != title:
+            category = "REVIEW"
+        else:
+            review_keywords = [
+                "sản phẩm", "trên tay", "đập hộp", "unbox", "đánh giá", "review",
+                "giá tiền", "cửa hàng", "mua ở", "link mua", "giỏ hàng", "đặt hàng",
+                "trải nghiệm thực tế", "ưu điểm", "nhược điểm", "chất liệu", "thương hiệu",
+                "hướng dẫn sử dụng", "công dụng", "chức năng", "bảo hành"
+            ]
+            text_to_check = (title + " " + srt_content[:500]).lower()
+            if any(k in text_to_check for k in review_keywords):
+                category = "REVIEW"
+            else:
+                category = "KHAC"
+
+    # Heuristic xác định niche nếu chưa có
+    if not niche:
+        if category == "REVIEW":
+            check_str = (product_name + " " + title + " " + srt_content[:500]).lower()
+            if any(w in check_str for w in ["điện thoại", "tai nghe", "sạc", "laptop", "bàn phím", "chuột", "cáp", "màn hình", "pin", "công nghệ", "camera", "máy ảnh", "ipad", "iphone", "loa", "smartwatch"]):
+                niche = "Điện tử - Công nghệ"
+            elif any(w in check_str for w in ["bếp", "nồi", "chảo", "hút bụi", "máy xay", "lọc", "gia dụng", "nhà cửa", "đèn", "vệ sinh", "bình giữ nhiệt"]):
+                niche = "Gia dụng - Đời sống"
+            elif any(w in check_str for w in ["son", "kem", "da", "serum", "mỹ phẩm", "trang điểm", "nước hoa", "chống nắng", "sữa rửa mặt", "skincare"]):
+                niche = "Mỹ phẩm - Làm đẹp"
+            elif any(w in check_str for w in ["áo", "quần", "giày", "dép", "túi", "balo", "thời trang", "váy", "đồng hồ", "nón", "mũ"]):
+                niche = "Thời trang - Phụ kiện"
+            else:
+                niche = "Sản phẩm khác"
+        else:
+            niche = "Khác"
+
+    # Nếu chưa có product_name thì lấy theo title (trừ khi là 'Không có')
     if not product_name or is_refusal_text(product_name):
         product_name = title
 
-    return title, srt_content, product_name
+    # Chuẩn hóa tên sản phẩm chuẩn chính tả, xử lý bộ/set và loại bỏ từ ô tô/xe hơi
+    product_name = sanitize_product_name(product_name, niche=niche, title=title)
+
+    if not comment_text or comment_text.lower() in ["không có", "khong co", "none", "n/a"] or is_refusal_text(comment_text):
+        comment_text = (
+            f"Xem xong clip \"{title}\" thấy tiện thực sự luôn! "
+            f"Bác nào đang cần {product_name} dùng chuẩn như trong video thì tham khảo ngay link sản phẩm bên dưới nhé."
+        )
+
+    if not thumbnail_text or thumbnail_text.lower() in ["không có", "khong co", "none", "n/a"] or is_refusal_text(thumbnail_text):
+        thumbnail_text = (
+            f"1. {title}\n"
+            f"2. {product_name}: dùng thực tế có ổn không?\n"
+            f"3. Mẹo hay với {product_name} ít ai biết"
+        )
+
+    if not products_search_text or products_search_text.lower() in ["không có", "khong co", "none", "n/a"] or is_refusal_text(products_search_text):
+        products_search_text = f"1. {product_name}"
+
+    if not sub_infor_text or is_refusal_text(sub_infor_text):
+        sub_infor_text = (
+            "Có sub cứng: Chưa xác định\n"
+            "Vị trí: Không có thông tin\n"
+            "Tọa độ (% khung hình): Không có\n"
+            "Kích thước ước lượng: Không có\n"
+            "Ghi chú: AI chưa trả về thẻ [SUB_INFOR]"
+        )
+
+    return title, srt_content, product_name, category, niche, comment_text, thumbnail_text, products_search_text, sub_infor_text
 
 
 
 def transcribe_and_title(
     api_key: str,
-    audio_path: str,
+    media_path: str,
     model_name: str = "gemini-2.5-flash",
     custom_prompt: Optional[str] = None,
     log_cb: Optional[Callable[[str], None]] = None,
-) -> Tuple[str, str, str]:
+) -> Tuple[str, str, str, str, str, str, str, str, str]:
     """
-    Gửi file âm thanh lên Gemini API, nhận về tiêu đề, nội dung SRT và tên sản phẩm.
+    Gửi file đa phương tiện (video preview hoặc audio) lên Gemini API,
+    chờ xử lý hoàn tất và nhận về tiêu đề, nội dung SRT, tên sản phẩm, phân loại và ngành hàng.
     """
     if log_cb:
         log_cb(f"Khởi tạo kết nối Gemini API (Model: {model_name})...")
@@ -405,20 +1005,43 @@ def transcribe_and_title(
     client = genai.Client(api_key=api_key, http_options={"timeout": 600000})
     prompt = custom_prompt or DEFAULT_PROMPT
 
+    media_name = os.path.basename(media_path)
     if log_cb:
-        log_cb(f"Đang tải file âm thanh lên Google Files API...")
+        log_cb(f"Đang tải file lên Google Files API ({media_name})...")
 
-    uploaded_file = client.files.upload(file=audio_path)
+    uploaded_file = client.files.upload(file=media_path)
 
     try:
-        # Đợi file ở trạng thái ACTIVE nếu cần
-        if log_cb:
-            log_cb(f"File đã tải lên ({uploaded_file.name}). Đang gửi yêu cầu sinh phụ đề và tiêu đề...")
+        # Nếu là file video, Google Files API cần vài giây để trích xuất frame từ PROCESSING -> ACTIVE
+        file_state_str = getattr(uploaded_file.state, "name", str(uploaded_file.state or "")).upper()
+        if "ACTIVE" not in file_state_str:
+            if log_cb:
+                log_cb(f"Đang đợi Google Gemini xử lý khung hình video (trạng thái: {file_state_str})...")
+            wait_start = time.time()
+            while "PROCESSING" in file_state_str or "UNSPECIFIED" in file_state_str:
+                time.sleep(2)
+                uploaded_file = client.files.get(name=uploaded_file.name)
+                file_state_str = getattr(uploaded_file.state, "name", str(uploaded_file.state or "")).upper()
+                if time.time() - wait_start > 180:
+                    raise TimeoutError("Hết thời gian chờ Google Gemini xử lý video (quá 3 phút).")
 
-        response = client.models.generate_content(
-            model=model_name,
-            contents=[uploaded_file, prompt],
-        )
+            if "FAILED" in file_state_str:
+                err_detail = getattr(uploaded_file, "error", "Lỗi không xác định từ Google Files API")
+                raise RuntimeError(f"Google Gemini xử lý video thất bại: {err_detail}")
+
+        if log_cb:
+            log_cb(f"File đã sẵn sàng (ACTIVE). Đang gửi yêu cầu sinh kịch bản và tiêu đề...")
+
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[uploaded_file, prompt],
+            )
+        except Exception as api_err:
+            err_low = str(api_err).lower()
+            if any(k in err_low for k in ["429", "resource_exhausted", "quota", "rate limit", "too many requests"]):
+                raise GeminiQuotaLimitError(f"Gemini API đã đạt giới hạn hạn mức (Quota/Rate Limit): {api_err}") from api_err
+            raise
 
         response_text = response.text or ""
         if not response_text:
@@ -427,8 +1050,8 @@ def transcribe_and_title(
         if log_cb:
             log_cb("Nhận kết quả thành công từ Gemini. Đang xử lý bóc tách...")
 
-        title, srt, product_name = parse_gemini_response(response_text)
-        return title, srt, product_name
+        title, srt, product_name, category, niche, comment_text, thumbnail_text, products_search_text, sub_infor_text = parse_gemini_response(response_text)
+        return title, srt, product_name, category, niche, comment_text, thumbnail_text, products_search_text, sub_infor_text
 
     finally:
         # Xóa file đã upload trên Google Cloud để dọn dẹp
@@ -446,6 +1069,7 @@ def process_single_video(
     mode: str = "chrome",
     chrome_port: int = 9222,
     model_name: str = "gemini-2.5-flash",
+    media_mode: str = "video",
     custom_prompt: Optional[str] = None,
     rename_video: bool = True,
     create_subfolder: bool = True,
@@ -453,156 +1077,339 @@ def process_single_video(
     metadata_template: Optional[str] = None,
     output_dir: Optional[str] = None,
     keep_temp_audio: bool = False,
+    force_fresh_tab: bool = False,
+    subdivide_niche: bool = False,
+    auto_clean_other: bool = False,
+    filter_large_text: bool = True,
+    is_cancelled: Optional[Callable[[], bool]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> dict:
     """
     Quy trình hoàn chỉnh cho 1 video:
+    0. Quét AI OCR: Nếu bật filter_large_text và phát hiện tiêu đề chữ to tiếng Trung/ngoại ngữ -> Xóa và bỏ qua ngay
     1. Trích xuất audio
-    2. Gửi qua Chrome Debugging (tab Gemini) hoặc Gemini API để nhận title, srt và tên sản phẩm
-    3. Tạo thư mục riêng theo title (nếu create_subfolder=True)
-    4. Đổi tên video và di chuyển vào thư mục riêng
-    5. Ghi file .srt vào thư mục riêng
-    6. Ghi file metadata.txt vào thư mục riêng (nếu create_metadata=True)
-    7. Xóa audio tạm
+    2. Gửi qua Chrome Debugging (tab Gemini) hoặc Gemini API để nhận title, srt, tên sản phẩm, phân loại và ngành hàng
+    3. Nhận diện nội dung & ngành hàng (nếu subdivide_niche: chia nhỏ theo ngành hàng trong 'Video review')
+    4. Tự động xóa dọn dẹp nếu auto_clean_other=True và video là 'Khác'
+    5. Tạo thư mục riêng theo title (nếu create_subfolder=True) nằm trong thư mục phân loại
+    6. Đổi tên video và di chuyển vào thư mục riêng
+    7. Ghi file .srt vào thư mục riêng
+    8. Ghi file metadata.txt vào thư mục riêng (nếu create_metadata=True)
+    9. Xóa audio tạm
     """
+    if is_cancelled and is_cancelled():
+        raise InterruptedError("Tiến trình đã bị dừng bởi người dùng.")
+
     video_p = Path(video_path).resolve()
     if not video_p.exists():
         raise FileNotFoundError(f"Không tìm thấy file: {video_path}")
 
-    # 1. Trích xuất audio
-    temp_audio = extract_audio(str(video_p), log_cb=log_cb)
 
-    # Đo thời lượng thực tế của video / audio bằng ffprobe
-    dur_sec, dur_str = get_media_duration(temp_audio)
+
+    # 1. Chuẩn bị media gửi lên Gemini (Video AI Preview hoặc Audio MP3)
+    temp_media = ""
+    is_video_media = (media_mode.lower() == "video")
+    if is_video_media:
+        temp_media = compress_video_for_ai(str(video_p), log_cb=log_cb)
+    else:
+        temp_media = extract_audio(str(video_p), log_cb=log_cb)
+
+    if is_cancelled and is_cancelled():
+        raise InterruptedError("Tiến trình đã bị dừng bởi người dùng.")
+
+    # Đo thời lượng thực tế của video / media bằng ffprobe
+    dur_sec, dur_str = get_media_duration(temp_media)
     if dur_sec <= 0:
         dur_sec, dur_str = get_media_duration(str(video_p))
 
     base_prompt = custom_prompt or DEFAULT_PROMPT
     if dur_sec > 0:
+        min_words = max(15, int(dur_sec * 4.1))
+        max_words = max(20, int(dur_sec * 4.5))
+        filter_note = (
+            " (Đang BẬT lọc REJECT_FOREIGN_TEXT với tiêu đề to/chú thích ngoại ngữ; phụ đề nhỏ ở đáy màn hình vẫn hợp lệ)."
+            if filter_large_text
+            else " (Đang TẮT lọc chữ ngoại ngữ)."
+        )
         duration_header = (
-            f"⚠️ LƯU Ý BẮT BUỘC QUAN TRỌNG NHẤT:\n"
-            f"1. BẮT BUỘC VIẾT TIẾNG VIỆT CÓ DẤU ĐẦY ĐỦ 100% cho cả [PRODUCT], [TITLE] và [SRT]! TUYỆT ĐỐI KHÔNG VIẾT TIẾNG VIỆT KHÔNG DẤU (Cấm viết 'Dan cuong luc...', phải viết 'Dán cường lực...')!\n"
-            f"2. File âm thanh này có tổng thời lượng chính xác là: {dur_str} (xấp xỉ {int(dur_sec)} giây).\n"
-            f"   - Bạn PHẢI bóc phụ đề đầy đủ toàn bộ lời thoại từ giây 00:00:00 cho đến tận giây cuối cùng (khoảng {dur_str}).\n"
-            f"   - TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt hay kết bài sớm ở 30s! Dòng SRT cuối cùng BẮT BUỘC phải chạm mốc kết thúc (~{dur_str}). Phải bóc tách trọn vẹn cả phần sau của video!\n\n"
+            f"⏱ THỜI LƯỢNG VIDEO: {dur_str} ({int(dur_sec)} giây) | GIỌNG ĐỌC: Vbee Ngọc Huyền 1.1x (~4.3 từ/giây). "
+            f"Hãy tính toán viết [SRT] đạt tổng khoảng {min_words}–{max_words} từ, nối sát nhau (nghỉ giữa các dòng chỉ 0.05–0.15s) để đọc liên tục xuyên suốt từ 00:00:00 đến ~{dur_str}, "
+            f"đồng thời vẫn đảm bảo nội dung sâu sắc, đúng tệp khách hàng và đủ các tiêu chuẩn đã nêu.{filter_note}\n\n"
         )
         prompt_to_send = duration_header + base_prompt
         if log_cb:
-            log_cb(f"Thời lượng video: {dur_str} ({int(dur_sec)} giây). Đã truyền mốc thời lượng vào Prompt.")
+            log_cb(f"Thời lượng video: {dur_str} ({int(dur_sec)} giây). Đã truyền mốc thời lượng & bộ lọc kiểm tra vào Prompt.")
     else:
         prompt_to_send = base_prompt
 
+    thumb_image_temp_path: Optional[str] = None
+    ref_frame_path: Optional[str] = None
     try:
         # 2. Xử lý nhận kịch bản theo mode
         if mode == "chrome":
             from chrome_controller import transcribe_via_chrome
-            title, srt_content, product_name = transcribe_via_chrome(
-                audio_path=temp_audio,
+            title, srt_content, product_name, category, niche, comment_text, thumbnail_text, products_search_text, sub_infor_text = transcribe_via_chrome(
+                media_path=temp_media,
                 port=chrome_port,
                 custom_prompt=prompt_to_send,
+                force_fresh_tab=force_fresh_tab,
+                is_cancelled=is_cancelled,
+                log_cb=log_cb,
+            )
+        elif mode == "muse":
+            from muse_controller import transcribe_via_muse
+            if create_metadata and is_video_media:
+                ref_frame_path = extract_hd_thumbnail_frame(str(video_p), log_cb=log_cb)
+            title, srt_content, product_name, category, niche, comment_text, thumbnail_text, products_search_text, sub_infor_text, thumb_image_temp_path = transcribe_via_muse(
+                media_path=temp_media,
+                port=chrome_port,
+                custom_prompt=prompt_to_send,
+                force_fresh_tab=force_fresh_tab,
+                generate_thumbnail_image=create_metadata,
+                ref_image_path=ref_frame_path,
+                is_cancelled=is_cancelled,
                 log_cb=log_cb,
             )
         else:
             if not api_key:
                 raise ValueError("Cần cung cấp API Key khi sử dụng chế độ Gemini API.")
-            title, srt_content, product_name = transcribe_and_title(
+            title, srt_content, product_name, category, niche, comment_text, thumbnail_text, products_search_text, sub_infor_text = transcribe_and_title(
                 api_key=api_key,
-                audio_path=temp_audio,
+                media_path=temp_media,
                 model_name=model_name,
                 custom_prompt=prompt_to_send,
                 log_cb=log_cb,
             )
 
+        # XỬ LÝ LOẠI BỎ VÀ XÓA VIDEO KHÔNG ĐẠT YÊU CẦU:
+        # 1. Bị từ chối do Watermark, Tiêu đề ngoại ngữ, hoặc Không phải nội dung Review
+        # 2. Hoặc phân loại là "KHAC" (không phải review/trải nghiệm sản phẩm)
+        is_rejected = category.startswith("REJECT_")
+        if is_rejected or (category == "KHAC" and auto_clean_other):
+            reason_map = {
+                "REJECT_WATERMARK": "Phát hiện Watermark / Logo tác giả trên video",
+                "REJECT_FOREIGN_TEXT": "Phát hiện tiêu đề hoặc chú thích ngoại ngữ nổi bật trên video",
+                "REJECT_NOT_REVIEW": "Nội dung không phải review, giới thiệu, hướng dẫn, trải nghiệm sản phẩm hoặc mẹo vặt",
+                "REJECT_OTHER": "Video không đạt tiêu chuẩn yêu cầu",
+                "KHAC": "Nội dung không phải review, giới thiệu, hướng dẫn hay mẹo vặt",
+            }
+            reason = reason_map.get(category, "Video không đạt yêu cầu review")
+            if log_cb:
+                log_cb(f"🚫 {reason}: {title}")
+                log_cb(f"🧹 Đang xóa video '{video_p.name}' khỏi thư mục gốc...")
+            safe_delete_path(video_p)
+            if log_cb:
+                log_cb(f"✔ Đã xóa video '{video_p.name}' thành công!")
+
+            return {
+                "success": True,
+                "title": f"[Đã xóa] {video_p.stem}",
+                "category": category,
+                "niche": "Khác",
+                "category_name": f"Đã xóa ({reason})",
+                "category_dir_name": "Đã tự động xóa",
+                "product_name": "Không có",
+                "folder_path": "",
+                "video_path": "",
+                "srt_path": "",
+                "metadata_path": "",
+                "comment_path": "",
+                "thumbnail_path": "",
+                "products_path": "",
+                "sub_infor_path": "",
+                "srt_content": "",
+                "auto_cleaned": True,
+                "rejected": True,
+                "rejected_reason": reason,
+            }
+
+        has_hard_sub = detect_has_hard_sub(sub_infor_text)
+        sub_folder_name = "Có sub" if has_hard_sub else "Không sub"
+
+        cat_display = f"Review ({sub_folder_name})"
+        if log_cb:
+            log_cb(f"🏷 Nhận diện nội dung: [{cat_display}] - Ngành hàng: [{niche}] - Sub cứng: [{sub_folder_name}]")
+
         base_dir = Path(output_dir).resolve() if output_dir else video_p.parent
 
-        # 3. Tạo thư mục riêng cùng tên với tiêu đề nếu bật create_subfolder
-        if create_subfolder:
-            item_folder = base_dir / title
-            # Tránh trùng lặp tên thư mục nếu đã tồn tại và không phải thư mục gốc
-            counter = 1
-            while item_folder.exists() and not (item_folder.is_dir() and video_p.parent == item_folder):
-                # Kiểm tra nếu thư mục đã có sẵn file của chính video này
-                if (item_folder / f"{title}{video_p.suffix}").exists() and (item_folder / f"{title}{video_p.suffix}") == video_p:
-                    break
-                item_folder = base_dir / f"{title}_{counter}"
-                counter += 1
-            item_folder.mkdir(parents=True, exist_ok=True)
-            target_dir = item_folder
+        if category == "REVIEW":
+            if subdivide_niche and niche and niche != "Khác":
+                category_dir = base_dir / sub_folder_name / niche
+                category_dir_name = f"{sub_folder_name}/{niche}"
+            else:
+                category_dir = base_dir / sub_folder_name
+                category_dir_name = sub_folder_name
         else:
-            base_dir.mkdir(parents=True, exist_ok=True)
-            target_dir = base_dir
+            category_dir = base_dir / "Khác"
+            category_dir_name = "Khác"
 
-        ext = video_p.suffix
-        new_video_name = f"{title}{ext}"
-        new_srt_name = f"{title}.srt"
+        with _OUTPUT_LOCK:
+            category_dir.mkdir(parents=True, exist_ok=True)
 
-        final_video_path = target_dir / new_video_name
-        final_srt_path = target_dir / new_srt_name
+            if log_cb:
+                log_cb(f"📁 Chuyển vào thư mục phân loại: '{category_dir_name}'")
 
-        # Tránh trùng lặp tên nếu file đã tồn tại và khác file nguồn
-        counter = 1
-        while final_video_path.exists() and final_video_path != video_p:
-            final_video_path = target_dir / f"{title}_{counter}{ext}"
-            final_srt_path = target_dir / f"{title}_{counter}.srt"
-            counter += 1
+            # 3. Tạo thư mục riêng cùng tên với tiêu đề nếu bật create_subfolder
+            if create_subfolder:
+                item_folder = category_dir / title
+                # Tránh trùng lặp tên thư mục nếu đã tồn tại và không phải thư mục gốc
+                counter = 1
+                while item_folder.exists() and not (item_folder.is_dir() and video_p.parent == item_folder):
+                    # Kiểm tra nếu thư mục đã có sẵn file của chính video này
+                    if (item_folder / f"{title}{video_p.suffix}").exists() and (item_folder / f"{title}{video_p.suffix}") == video_p:
+                        break
+                    item_folder = category_dir / f"{title}_{counter}"
+                    counter += 1
+                item_folder.mkdir(parents=True, exist_ok=True)
+                target_dir = item_folder
+            else:
+                target_dir = category_dir
+
+            ext = video_p.suffix
+            base_stem = title if rename_video else video_p.stem
+            new_video_name = f"{base_stem}{ext}"
+            new_srt_name = f"{base_stem}.srt"
+
+            final_video_path = target_dir / new_video_name
+            final_srt_path = target_dir / new_srt_name
+
+            # Tránh trùng lặp tên nếu file đã tồn tại và khác file nguồn
+            counter = 1
+            while final_video_path.exists() and final_video_path != video_p:
+                final_video_path = target_dir / f"{base_stem}_{counter}{ext}"
+                final_srt_path = target_dir / f"{base_stem}_{counter}.srt"
+                counter += 1
+
+            # Tạo file giữ chỗ để worker song song khác không chọn trùng tên
+            final_srt_path.touch()
 
         # 4. Ghi file SRT (mã hóa utf-8 có BOM để tương thích tốt mọi phần mềm)
         if log_cb:
             log_cb(f"Đang ghi file phụ đề: {final_srt_path.name}...")
 
+        # Làm sạch triệt để lần cuối trước khi ghi đĩa
+        srt_content = clean_srt_content(srt_content, media_name=video_p.name)
         with open(final_srt_path, "w", encoding="utf-8-sig") as f:
             f.write(srt_content)
 
-        # 5. Đổi tên hoặc di chuyển video vào thư mục thành phẩm
-        if rename_video:
-            if video_p != final_video_path:
-                if log_cb:
-                    log_cb(f"Đang di chuyển video vào thư mục: '{target_dir.name}/{final_video_path.name}'...")
-                shutil.move(str(video_p), str(final_video_path))
-        else:
-            if video_p != final_video_path:
-                if log_cb:
-                    log_cb(f"Đang sao chép video vào thư mục: '{target_dir.name}/{final_video_path.name}'...")
-                shutil.copy2(str(video_p), str(final_video_path))
-            else:
-                final_video_path = video_p
-
-        # 6. Ghi file metadata.txt (nếu bật create_metadata)
-        metadata_path = None
-        if create_metadata:
-            meta_file_path = target_dir / "metadata.txt"
-            tpl = metadata_template or DEFAULT_METADATA_TEMPLATE
-            meta_content = tpl.format(product_name=product_name)
+        # 5. Luôn di chuyển video đã xử lý sang thư mục thành phẩm (không để lại ở thư mục gốc)
+        if video_p != final_video_path:
             if log_cb:
-                log_cb(f"Đang tạo file metadata: metadata.txt (Sản phẩm: {product_name})...")
+                log_cb(f"Đang di chuyển video vào thư mục: '{category_dir_name}/{target_dir.name}/{final_video_path.name}'...")
+            shutil.move(str(video_p), str(final_video_path))
+        else:
+            final_video_path = video_p
+
+        # 6. Ghi file metadata.txt, Comment.txt, Thumbnail.txt, Sản phẩm.txt & Subinfor.txt (nếu bật create_metadata)
+        metadata_path = None
+        comment_path = None
+        thumbnail_path = None
+        products_path = None
+        sub_infor_path = None
+        if create_metadata:
+            meta_filename = "metadata.txt" if create_subfolder else f"{final_video_path.stem}_metadata.txt"
+            meta_file_path = target_dir / meta_filename
+            tpl = metadata_template or DEFAULT_METADATA_TEMPLATE
+            product_name = sanitize_product_name(product_name, niche=niche, title=title)
+            meta_content = tpl.replace("{product_name}", product_name).replace("{title}", title)
+            if log_cb:
+                log_cb(f"Đang tạo file metadata: {meta_filename} (Sản phẩm: {product_name})...")
             with open(meta_file_path, "w", encoding="utf-8-sig") as f:
                 f.write(meta_content)
             metadata_path = str(meta_file_path)
 
+            comment_filename = "Comment.txt" if create_subfolder else f"{final_video_path.stem}_Comment.txt"
+            comment_file_path = target_dir / comment_filename
+            comment_file_content = (
+                f"{comment_text.strip()}\n\n"
+                f"Link sản phẩm:\n"
+                f"- \n"
+                f"- \n"
+                f"- "
+            )
+            if log_cb:
+                log_cb(f"Đang tạo file bình luận kêu gọi mua hàng: {comment_filename}...")
+            with open(comment_file_path, "w", encoding="utf-8-sig") as f:
+                f.write(comment_file_content)
+            comment_path = str(comment_file_path)
+
+            thumb_filename = "Thumbnail.txt" if create_subfolder else f"{final_video_path.stem}_Thumbnail.txt"
+            thumb_file_path = target_dir / thumb_filename
+            if log_cb:
+                log_cb(f"Đang tạo file gợi ý tiêu đề thumbnail: {thumb_filename}...")
+            with open(thumb_file_path, "w", encoding="utf-8-sig") as f:
+                f.write(thumbnail_text)
+            thumbnail_path = str(thumb_file_path)
+
+            sp_filename = "Sản phẩm.txt" if create_subfolder else f"{final_video_path.stem}_Sản phẩm.txt"
+            sp_file_path = target_dir / sp_filename
+            if log_cb:
+                log_cb(f"Đang tạo file gợi ý sản phẩm tìm kiếm: {sp_filename}...")
+            with open(sp_file_path, "w", encoding="utf-8-sig") as f:
+                f.write(products_search_text)
+            products_path = str(sp_file_path)
+
+            sub_filename = "Subinfor.txt" if create_subfolder else f"{final_video_path.stem}_Subinfor.txt"
+            sub_file_path = target_dir / sub_filename
+            if log_cb:
+                log_cb(f"Đang tạo file thông tin sub cứng: {sub_filename}...")
+            with open(sub_file_path, "w", encoding="utf-8-sig") as f:
+                f.write(sub_infor_text)
+            sub_infor_path = str(sub_file_path)
+
+        # 7. Lưu ảnh Thumbnail do Muse AI tạo (nếu có)
+        thumbnail_image_path = None
+        if thumb_image_temp_path and os.path.exists(thumb_image_temp_path):
+            img_ext = Path(thumb_image_temp_path).suffix or ".png"
+            thumb_img_name = f"Thumbnail{img_ext}" if create_subfolder else f"{final_video_path.stem}_Thumbnail{img_ext}"
+            thumb_img_dest = target_dir / thumb_img_name
+            shutil.move(str(thumb_image_temp_path), str(thumb_img_dest))
+            thumb_image_temp_path = None
+            thumbnail_image_path = str(thumb_img_dest)
+            if log_cb:
+                log_cb(f"🖼 Đã lưu ảnh Thumbnail: {thumb_img_name}")
+
         if log_cb:
-            file_count = 3 if create_metadata else 2
-            log_cb(f"HOÀN THÀNH: Đã lưu {file_count} file vào thư mục '{target_dir.name}'")
+            file_count = (7 if create_metadata else 2) + (1 if thumbnail_image_path else 0)
+            log_cb(f"HOÀN THÀNH: Đã lưu {file_count} file vào thư mục '{category_dir_name}/{target_dir.name}'")
 
         return {
             "success": True,
             "title": title,
+            "category": category,
+            "niche": niche,
+            "category_name": cat_display,
+            "category_dir_name": category_dir_name,
             "product_name": product_name,
             "folder_path": str(target_dir),
             "video_path": str(final_video_path),
             "srt_path": str(final_srt_path),
             "metadata_path": metadata_path,
+            "comment_path": comment_path,
+            "thumbnail_path": thumbnail_path,
+            "thumbnail_image_path": thumbnail_image_path,
+            "products_path": products_path,
+            "sub_infor_path": sub_infor_path,
+            "has_hard_sub": has_hard_sub,
             "srt_content": srt_content,
+            "auto_cleaned": False,
         }
 
 
     finally:
-        # Xóa audio tạm
-        if not keep_temp_audio and os.path.exists(temp_audio):
-            try:
-                os.remove(temp_audio)
-                # Dọn thư mục tạm nếu rỗng
-                parent_temp = Path(temp_audio).parent
-                if parent_temp.name == "_temp_audio" and not any(parent_temp.iterdir()):
-                    parent_temp.rmdir()
-            except Exception:
-                pass
+        for tmp_p in (thumb_image_temp_path, ref_frame_path):
+            if tmp_p and os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except Exception:
+                    pass
+        # Xóa media tạm (chỉ xóa nếu khác video gốc và không bật keep_temp_audio)
+        if temp_media and os.path.exists(temp_media) and Path(temp_media).resolve() != video_p:
+            if not keep_temp_audio:
+                try:
+                    os.remove(temp_media)
+                    parent_temp = Path(temp_media).parent
+                    if parent_temp.name in ["_temp_audio", "_temp_media"] and not any(parent_temp.iterdir()):
+                        parent_temp.rmdir()
+                except Exception:
+                    pass

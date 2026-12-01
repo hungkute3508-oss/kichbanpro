@@ -63,6 +63,12 @@ def main():
         help="Model Gemini sử dụng (Mặc định: gemini-2.5-flash).",
     )
     parser.add_argument(
+        "--media-mode",
+        choices=["video", "audio"],
+        default=None,
+        help="Dữ liệu gửi lên AI: 'video' (Nén video preview 480p xem cả hình ảnh + âm thanh) hoặc 'audio' (Chỉ MP3). Mặc định: video.",
+    )
+    parser.add_argument(
         "--output-dir",
         dest="output_dir",
         default=None,
@@ -88,7 +94,21 @@ def main():
         action="store_true",
         help="Không tạo file metadata.txt trong thư mục video (Mặc định: Có tạo).",
     )
-
+    parser.add_argument(
+        "--subdivide-niche",
+        action="store_true",
+        help="Tự động phân loại Video Review vào các thư mục con theo ngành hàng (Điện tử, Gia dụng, Mỹ phẩm...).",
+    )
+    parser.add_argument(
+        "--auto-clean-other",
+        action="store_true",
+        help="Tự động chuyển các video phân loại 'Khác' vào Thùng rác (Recycle Bin) để tiết kiệm ổ cứng.",
+    )
+    parser.add_argument(
+        "--no-filter-large-text",
+        action="store_true",
+        help="Không lọc xóa video có tiêu đề chữ to tiếng Trung/ngoại ngữ trên màn hình.",
+    )
 
     args = parser.parse_args()
     print_banner()
@@ -139,6 +159,7 @@ def main():
             sys.exit(0)
 
     model_name = args.model or cfg.get("model", "gemini-2.5-flash")
+    media_mode = args.media_mode or cfg.get("media_mode", "video")
     rename_video = not args.no_rename if args.no_rename else cfg.get("rename_video", True)
     output_dir = args.output_dir or cfg.get("output_dir") or None
     keep_audio = args.keep_audio or cfg.get("keep_temp_audio", False)
@@ -147,10 +168,17 @@ def main():
     create_metadata = not args.no_metadata if args.no_metadata else cfg.get("create_metadata", True)
     metadata_template = cfg.get("metadata_template")
 
+    subdivide_niche = args.subdivide_niche or cfg.get("subdivide_niche", False)
+    auto_clean_other = args.auto_clean_other or cfg.get("auto_clean_other", False)
+    filter_large_text = not args.no_filter_large_text if args.no_filter_large_text else cfg.get("filter_large_text", True)
+
     print(f"{Fore.CYAN}Tổng số video cần xử lý: {len(video_files)}{Style.RESET_ALL}")
     print(f"Model: {Fore.YELLOW}{model_name}{Style.RESET_ALL}")
     print(f"Đổi tên video: {Fore.YELLOW}{'Có' if rename_video else 'Không'}{Style.RESET_ALL}")
     print(f"Tạo thư mục riêng: {Fore.YELLOW}{'Có' if create_subfolder else 'Không'}{Style.RESET_ALL}")
+    print(f"Phân loại theo ngành hàng: {Fore.YELLOW}{'Có' if subdivide_niche else 'Không'}{Style.RESET_ALL}")
+    print(f"Tự dọn dẹp video 'Khác': {Fore.YELLOW}{'Bật' if auto_clean_other else 'Tắt'}{Style.RESET_ALL}")
+    print(f"Lọc xóa video có chữ to: {Fore.YELLOW}{'Bật' if filter_large_text else 'Tắt'}{Style.RESET_ALL}")
     print(f"Tạo file metadata.txt: {Fore.YELLOW}{'Có' if create_metadata else 'Không'}{Style.RESET_ALL}")
     if output_dir:
         print(f"Thư mục xuất: {Fore.YELLOW}{output_dir}{Style.RESET_ALL}")
@@ -172,6 +200,7 @@ def main():
                 mode=mode,
                 chrome_port=chrome_port,
                 model_name=model_name,
+                media_mode=media_mode,
                 custom_prompt=cfg.get("custom_prompt"),
                 rename_video=rename_video,
                 create_subfolder=create_subfolder,
@@ -179,18 +208,39 @@ def main():
                 metadata_template=metadata_template,
                 output_dir=output_dir,
                 keep_temp_audio=keep_audio,
+                subdivide_niche=subdivide_niche,
+                auto_clean_other=auto_clean_other,
+                filter_large_text=filter_large_text,
+                force_fresh_tab=(idx > 1 and idx % 15 == 1),
                 log_cb=log_cb,
             )
 
             print(f"{Fore.GREEN}✔ THÀNH CÔNG!{Style.RESET_ALL}")
             print(f"  • Tiêu đề mới   : {Fore.CYAN}{res['title']}{Style.RESET_ALL}")
+            cat_label = "🛍 Review Sản Phẩm" if res.get("category") == "REVIEW" else "📁 Khác"
+            print(f"  • Phân loại     : {Fore.YELLOW}{cat_label} (Thư mục: {res.get('category_dir_name', '')}){Style.RESET_ALL}")
+            if res.get("niche"):
+                print(f"  • Ngành hàng    : {Fore.MAGENTA}{res['niche']}{Style.RESET_ALL}")
             if res.get("product_name"):
                 print(f"  • Sản phẩm      : {Fore.CYAN}{res['product_name']}{Style.RESET_ALL}")
-            print(f"  • Thư mục riêng : {res.get('folder_path', '')}")
-            print(f"  • File Video    : {res['video_path']}")
-            print(f"  • File SRT      : {res['srt_path']}")
-            if res.get("metadata_path"):
-                print(f"  • File Metadata : {res['metadata_path']}")
+            if res.get("rejected_reason"):
+                print(f"  • Tự động xóa   : {Fore.RED}Đã xóa video: {res['rejected_reason']}{Style.RESET_ALL}")
+            elif res.get("auto_cleaned"):
+                print(f"  • Tự động dọn   : {Fore.RED}Đã chuyển video 'Khác' vào Thùng rác (Recycle Bin){Style.RESET_ALL}")
+            else:
+                print(f"  • Thư mục riêng : {res.get('folder_path', '')}")
+                print(f"  • File Video    : {res['video_path']}")
+                print(f"  • File SRT      : {res['srt_path']}")
+                if res.get("metadata_path"):
+                    print(f"  • File Metadata : {res['metadata_path']}")
+                if res.get("comment_path"):
+                    print(f"  • File Comment  : {res['comment_path']}")
+                if res.get("thumbnail_path"):
+                    print(f"  • File Thumbnail: {res['thumbnail_path']}")
+                if res.get("products_path"):
+                    print(f"  • File Sản phẩm : {res['products_path']}")
+                if res.get("sub_infor_path"):
+                    print(f"  • File Subinfor : {res['sub_infor_path']}")
             success_count += 1
 
         except Exception as e:

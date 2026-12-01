@@ -1,4 +1,6 @@
 import os
+import queue
+import shutil
 import sys
 import threading
 import time
@@ -15,6 +17,7 @@ from PyQt6.QtCore import (
     pyqtSlot,
 )
 from PyQt6.QtGui import (
+    QAction,
     QColor,
     QFont,
     QIcon,
@@ -33,6 +36,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -48,7 +52,15 @@ from PyQt6.QtWidgets import (
 
 from chrome_controller import is_port_open, launch_chrome_with_debug
 from config import load_config, save_config
-from core import DEFAULT_METADATA_TEMPLATE, DEFAULT_PROMPT, process_single_video
+from core import (
+    DEFAULT_METADATA_TEMPLATE,
+    DEFAULT_PROMPT,
+    GeminiQuotaLimitError,
+    check_srt_issues,
+    process_single_video,
+    safe_delete_path,
+    scan_and_fix_srt_directory,
+)
 
 SUPPORTED_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".ts", ".m4v"}
 
@@ -207,6 +219,69 @@ QPushButton#stopBtn:disabled {
     color: #64748b;
 }
 
+QPushButton#checkSrtBtn {
+    background-color: #0f172a;
+    color: #38bdf8;
+    border: 1px solid #0284c7;
+    padding: 8px 14px;
+    border-radius: 6px;
+    font-weight: 600;
+}
+
+QPushButton#checkSrtBtn:hover {
+    background-color: #0284c7;
+    color: #ffffff;
+    border: 1px solid #38bdf8;
+}
+
+QPushButton#checkSrtBtn:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+    border: 1px solid #334155;
+}
+
+QPushButton#deleteKhacBtn {
+    background-color: #1e293b;
+    color: #f87171;
+    border: 1px solid #7f1d1d;
+    padding: 8px 14px;
+    border-radius: 6px;
+    font-weight: 600;
+}
+
+QPushButton#deleteKhacBtn:hover {
+    background-color: #991b1b;
+    color: #ffffff;
+    border: 1px solid #ef4444;
+}
+
+QPushButton#deleteKhacBtn:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+    border: 1px solid #334155;
+}
+
+QPushButton#deleteReviewBtn {
+    background-color: #1e293b;
+    color: #fb923c;
+    border: 1px solid #9a3412;
+    padding: 8px 14px;
+    border-radius: 6px;
+    font-weight: 600;
+}
+
+QPushButton#deleteReviewBtn:hover {
+    background-color: #c2410c;
+    color: #ffffff;
+    border: 1px solid #f97316;
+}
+
+QPushButton#deleteReviewBtn:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+    border: 1px solid #334155;
+}
+
 QTableWidget {
     background-color: #0f172a;
     border: 1px solid #334155;
@@ -319,12 +394,37 @@ QScrollBar::handle:vertical {
 QScrollBar::handle:vertical:hover {
     background: #475569;
 }
+
+QMenu {
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    padding: 4px;
+}
+
+QMenu::item {
+    padding: 6px 20px;
+    border-radius: 4px;
+}
+
+QMenu::item:selected {
+    background-color: #4f46e5;
+    color: #ffffff;
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: #334155;
+    margin: 4px 8px;
+}
 """
 
 
 class WorkerThread(QThread):
     log_signal = pyqtSignal(str)
-    item_updated = pyqtSignal(int, str, str, str)  # row, status, title, srt_path
+    item_updated = pyqtSignal(int, str, str, str, str, str, bool)  # row, status, title, srt_path, category, niche, auto_cleaned
+    quota_limit_signal = pyqtSignal(str)
     finished_signal = pyqtSignal()
 
     def __init__(
@@ -341,6 +441,10 @@ class WorkerThread(QThread):
         metadata_template: str,
         output_dir: Optional[str],
         keep_temp_audio: bool,
+        media_mode: str = "video",
+        subdivide_niche: bool = False,
+        auto_clean_other: bool = False,
+        filter_large_text: bool = True,
     ):
         super().__init__()
         self.tasks = tasks
@@ -348,6 +452,7 @@ class WorkerThread(QThread):
         self.chrome_port = chrome_port
         self.api_key = api_key
         self.model_name = model_name
+        self.media_mode = media_mode
         self.custom_prompt = custom_prompt
         self.rename_video = rename_video
         self.create_subfolder = create_subfolder
@@ -355,10 +460,14 @@ class WorkerThread(QThread):
         self.metadata_template = metadata_template
         self.output_dir = output_dir
         self.keep_temp_audio = keep_temp_audio
+        self.subdivide_niche = subdivide_niche
+        self.auto_clean_other = auto_clean_other
+        self.filter_large_text = filter_large_text
         self.is_running = True
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._is_paused = False
+        self.stopped_by_quota = False
 
     def pause(self):
         self._is_paused = True
@@ -376,63 +485,142 @@ class WorkerThread(QThread):
         self._is_paused = False
         self._pause_event.set()
 
+    def _process_one_task(self, task_idx: int, task: dict, worker_mode: str, channel_label: str) -> bool:
+        """Xử lý 1 video trên kênh AI chỉ định. Trả về False nếu kênh cần dừng do hết hạn mức/hủy."""
+        row = task["row"]
+        video_path = task["video_path"]
+        filename = os.path.basename(video_path)
+
+        self.log_signal.emit(f"\n=======================================================")
+        self.log_signal.emit(f"🎬 [{channel_label}] BẮT ĐẦU XỬ LÝ [{task_idx + 1}/{len(self.tasks)}]: {filename}")
+        self.log_signal.emit(f"=======================================================")
+        self.item_updated.emit(row, f"⏳ [{channel_label}] Đang xử lý...", "", "", "", "", False)
+
+        def log_callback(msg: str):
+            self.log_signal.emit(f"[{channel_label} | {filename}] {msg}")
+
+        try:
+            need_fresh_tab = (task_idx > 0 and task_idx % 15 == 0)
+
+            result = process_single_video(
+                video_path=video_path,
+                mode=worker_mode,
+                chrome_port=self.chrome_port,
+                api_key=self.api_key,
+                model_name=self.model_name,
+                media_mode=self.media_mode,
+                custom_prompt=self.custom_prompt,
+                rename_video=self.rename_video,
+                create_subfolder=self.create_subfolder,
+                create_metadata=self.create_metadata,
+                metadata_template=self.metadata_template,
+                output_dir=self.output_dir,
+                keep_temp_audio=self.keep_temp_audio,
+                subdivide_niche=self.subdivide_niche,
+                auto_clean_other=self.auto_clean_other,
+                filter_large_text=self.filter_large_text,
+                force_fresh_tab=need_fresh_tab,
+                is_cancelled=lambda: not self.is_running,
+                log_cb=log_callback,
+            )
+
+            if result.get("rejected_reason"):
+                r_reason = result["rejected_reason"]
+                if "Watermark" in r_reason:
+                    status_text = "🚫 Đã xóa (Watermark)"
+                elif "ngoại ngữ" in r_reason.lower():
+                    status_text = "🚫 Đã xóa (Tiêu đề ngoại ngữ)"
+                elif "không phải" in r_reason.lower():
+                    status_text = "🚫 Đã xóa (Không phải Review)"
+                else:
+                    status_text = f"🚫 Đã xóa ({r_reason[:15]})"
+            elif result.get("skipped_large_text"):
+                status_text = "🚫 Đã xóa (Chữ to)"
+            elif result.get("auto_cleaned"):
+                status_text = "🧹 Đã dọn dẹp"
+            else:
+                status_text = "✔ Hoàn thành"
+
+            self.item_updated.emit(
+                row,
+                status_text,
+                result["title"],
+                result.get("srt_path", ""),
+                result.get("category", "REVIEW"),
+                result.get("niche", "Khác"),
+                result.get("auto_cleaned", False),
+            )
+            self.log_signal.emit(f"✔ [{channel_label}] ĐÃ HOÀN TẤT: {result['title']}\n")
+            return True
+
+        except GeminiQuotaLimitError as e:
+            self.item_updated.emit(row, "⏸ Hết hạn mức (Đổi TK)", "", "", "", "", False)
+            self.log_signal.emit("\n" + "=" * 55)
+            self.log_signal.emit(f"🛑 KÊNH [{channel_label}] ĐẠT HẠN MỨC (LIMIT)!")
+            self.log_signal.emit(f"⚠️ Chi tiết: {e}")
+            if self.mode == "parallel":
+                self.log_signal.emit(f"👉 Kênh [{channel_label}] sẽ tạm nghỉ, kênh còn lại vẫn tiếp tục xử lý phần video còn lại!")
+            else:
+                self.stopped_by_quota = True
+                self.is_running = False
+                self.log_signal.emit(f"👉 Hãy đổi sang tài khoản khác trên Chrome, sau đó bấm '🚀 BẮT ĐẦU XỬ LÝ' để chạy tiếp từ video: {filename}")
+                self.quota_limit_signal.emit(str(e))
+            self.log_signal.emit("=" * 55 + "\n")
+            return False
+        except InterruptedError:
+            self.item_updated.emit(row, "⏸ Đã dừng", "", "", "", "", False)
+            self.log_signal.emit(f"⏹ [{channel_label}] ĐÃ DỪNG TIẾN TRÌNH THEO YÊU CẦU: {filename}\n")
+            return False
+        except Exception as e:
+            self.item_updated.emit(row, f"✘ Lỗi: {e}", "", "", "", "", False)
+            self.log_signal.emit(f"✘ [{channel_label}] LỖI VỚI {filename}: {str(e)}\n")
+            return True
+
+    def _wait_if_paused(self) -> bool:
+        """Chờ nếu đang tạm dừng. Trả về False nếu bị hủy."""
+        if not self._pause_event.is_set():
+            self.log_signal.emit("⏸ ĐANG TẠM DỪNG: Tiến trình tạm dừng trước video kế tiếp. Đang chờ bạn nhấn '▶ Tiếp Tục'...")
+            while not self._pause_event.is_set():
+                if not self.is_running:
+                    return False
+                time.sleep(0.3)
+        return self.is_running
+
     def run(self):
-        for task in self.tasks:
-            if not self.is_running:
-                break
+        if self.mode == "parallel":
+            task_queue: queue.Queue = queue.Queue()
+            for task_idx, task in enumerate(self.tasks):
+                task_queue.put((task_idx, task))
 
-            # Kiểm tra trạng thái tạm dừng trước khi bắt đầu video tiếp theo
-            if not self._pause_event.is_set():
-                self.log_signal.emit("⏸ ĐANG TẠM DỪNG: Tiến trình tạm dừng trước video kế tiếp. Đang chờ bạn nhấn '▶ Tiếp Tục'...")
-                while not self._pause_event.is_set():
-                    if not self.is_running:
+            def worker_loop(worker_mode: str, channel_label: str):
+                while self.is_running:
+                    if not self._wait_if_paused():
                         break
-                    time.sleep(0.3)
+                    try:
+                        task_idx, task = task_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    try:
+                        keep_going = self._process_one_task(task_idx, task, worker_mode, channel_label)
+                        if not keep_going:
+                            break
+                    finally:
+                        task_queue.task_done()
 
-            if not self.is_running:
-                break
-
-            row = task["row"]
-            video_path = task["video_path"]
-            filename = os.path.basename(video_path)
-
-            self.log_signal.emit(f"\n=======================================================")
-            self.log_signal.emit(f"🎬 BẮT ĐẦU XỬ LÝ: {filename}")
-            self.log_signal.emit(f"=======================================================")
-            self.item_updated.emit(row, "Đang xử lý...", "", "")
-
-            def log_callback(msg: str):
-                self.log_signal.emit(f"[{filename}] {msg}")
-
-            try:
-                result = process_single_video(
-                    video_path=video_path,
-                    mode=self.mode,
-                    chrome_port=self.chrome_port,
-                    api_key=self.api_key,
-                    model_name=self.model_name,
-                    custom_prompt=self.custom_prompt,
-                    rename_video=self.rename_video,
-                    create_subfolder=self.create_subfolder,
-                    create_metadata=self.create_metadata,
-                    metadata_template=self.metadata_template,
-                    output_dir=self.output_dir,
-                    keep_temp_audio=self.keep_temp_audio,
-                    log_cb=log_callback,
-                )
-
-                self.item_updated.emit(
-                    row,
-                    "✔ Hoàn thành",
-                    result["title"],
-                    result["srt_path"],
-                )
-                self.log_signal.emit(f"✔ ĐÃ HOÀN TẤT: {result['title']}\n")
-
-
-            except Exception as e:
-                self.item_updated.emit(row, f"✘ Lỗi: {e}", "", "")
-                self.log_signal.emit(f"✘ LỖI VỚI {filename}: {str(e)}\n")
+            self.log_signal.emit("⚡ KHỞI ĐỘNG CHẾ ĐỘ SONG SONG: [Gemini] + [Muse AI] cùng lấy video từ hàng đợi...")
+            t_gemini = threading.Thread(target=worker_loop, args=("chrome", "Gemini"), daemon=True)
+            t_muse = threading.Thread(target=worker_loop, args=("muse", "Muse AI"), daemon=True)
+            t_gemini.start()
+            t_muse.start()
+            t_gemini.join()
+            t_muse.join()
+        else:
+            channel_label = {"chrome": "Gemini", "muse": "Muse AI", "api": "Gemini API"}.get(self.mode, self.mode)
+            for task_idx, task in enumerate(self.tasks):
+                if not self.is_running or not self._wait_if_paused():
+                    break
+                if not self._process_one_task(task_idx, task, self.mode, channel_label):
+                    break
 
         self.finished_signal.emit()
 
@@ -470,33 +658,74 @@ class MainWindow(QMainWindow):
 
         main_layout.addLayout(header_layout)
 
-        # 2. CHẾ ĐỘ XỬ LÝ (CHROME DEBUG vs GEMINI API)
-        mode_group = QGroupBox("Chế Độ Kết Nối Gemini")
+        # 2. CHẾ ĐỘ XỬ LÝ (CHROME DEBUG vs MUSE AI vs SONG SONG vs GEMINI API)
+        mode_group = QGroupBox("Chế Độ Kết Nối AI")
         mode_layout = QVBoxLayout(mode_group)
         mode_layout.setContentsMargins(14, 12, 14, 12)
         mode_layout.setSpacing(10)
 
         # Mode Selection Radios
         radio_layout = QHBoxLayout()
-        self.radio_chrome = QRadioButton("🌐 Điều Khiển Chrome Debug (Tab Gemini Đang Mở - KHÔNG CẦN API KEY)")
-        self.radio_api = QRadioButton("🔑 Dùng Gemini API Key")
+        self.radio_chrome = QRadioButton("🌐 Chrome Debug (Gemini)")
+        self.radio_muse = QRadioButton("🤖 Chrome Debug (Muse AI)")
+        self.radio_parallel = QRadioButton("⚡ Song Song (Gemini + Muse AI)")
+        self.radio_parallel.setToolTip("Chạy song song 2 tab Gemini và Muse AI trên Chrome Debug để nhân đôi tốc độ xử lý hàng loạt")
+        self.radio_api = QRadioButton("🔑 Gemini API Key")
 
         saved_mode = self.config.get("mode", "chrome")
         if saved_mode == "api":
             self.radio_api.setChecked(True)
+        elif saved_mode == "muse":
+            self.radio_muse.setChecked(True)
+        elif saved_mode == "parallel":
+            self.radio_parallel.setChecked(True)
         else:
             self.radio_chrome.setChecked(True)
 
         self.mode_group_btn = QButtonGroup()
         self.mode_group_btn.addButton(self.radio_chrome)
+        self.mode_group_btn.addButton(self.radio_muse)
+        self.mode_group_btn.addButton(self.radio_parallel)
         self.mode_group_btn.addButton(self.radio_api)
         self.radio_chrome.toggled.connect(self.on_mode_changed)
+        self.radio_muse.toggled.connect(self.on_mode_changed)
+        self.radio_parallel.toggled.connect(self.on_mode_changed)
 
         radio_layout.addWidget(self.radio_chrome)
-        radio_layout.addSpacing(25)
+        radio_layout.addSpacing(15)
+        radio_layout.addWidget(self.radio_muse)
+        radio_layout.addSpacing(15)
+        radio_layout.addWidget(self.radio_parallel)
+        radio_layout.addSpacing(15)
         radio_layout.addWidget(self.radio_api)
         radio_layout.addStretch()
         mode_layout.addLayout(radio_layout)
+
+        # Media Mode Selection (Video AI Preview vs Audio MP3)
+        media_mode_layout = QHBoxLayout()
+        lbl_media_title = QLabel("Dữ liệu gửi AI:")
+        lbl_media_title.setStyleSheet("font-weight: 600; color: #38bdf8;")
+        self.radio_media_video = QRadioButton("🎬 Đẩy cả Video Preview (Hình ảnh + Âm thanh - Khớp 100% Timeline & Thao tác)")
+        self.radio_media_video.setToolTip("Tự động nén video sang bản AI Preview siêu nhẹ (480p, ~8-15MB) để Gemini nhìn rõ thao tác và đọc chữ trên màn hình")
+        self.radio_media_audio = QRadioButton("🎵 Chỉ MP3 (Chỉ âm thanh - Siêu tốc)")
+        self.radio_media_audio.setToolTip("Chỉ trích xuất âm thanh MP3 nhẹ 1-2MB, không có hình ảnh")
+
+        saved_media_mode = self.config.get("media_mode", "video")
+        if saved_media_mode == "audio":
+            self.radio_media_audio.setChecked(True)
+        else:
+            self.radio_media_video.setChecked(True)
+
+        self.media_group_btn = QButtonGroup()
+        self.media_group_btn.addButton(self.radio_media_video)
+        self.media_group_btn.addButton(self.radio_media_audio)
+
+        media_mode_layout.addWidget(lbl_media_title)
+        media_mode_layout.addWidget(self.radio_media_video)
+        media_mode_layout.addSpacing(15)
+        media_mode_layout.addWidget(self.radio_media_audio)
+        media_mode_layout.addStretch()
+        mode_layout.addLayout(media_mode_layout)
 
         # Panel 1: Chrome Debug Options
         self.chrome_panel = QFrame()
@@ -615,22 +844,27 @@ class MainWindow(QMainWindow):
 
         # Table List
         self.table = QTableWidget()
-        self.table.setColumnCount(5)
+        self.table.setColumnCount(6)
         self.table.setHorizontalHeaderLabels([
             "Tên File Gốc",
             "Kích Thước",
             "Trạng Thái",
+            "Phân Loại",
             "Tiêu Đề Nội Dung (Tên Mới)",
             "Đường Dẫn SRT",
         ])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(0, 240)
-        self.table.setColumnWidth(4, 200)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 220)
+        self.table.setColumnWidth(3, 130)
+        self.table.setColumnWidth(5, 180)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_table_context_menu)
         self.table.itemClicked.connect(self.on_table_item_clicked)
         top_layout.addWidget(self.table)
 
@@ -697,9 +931,13 @@ class MainWindow(QMainWindow):
 
         # 4. BOTTOM CONTROLS & PROGRESS
         control_frame = QFrame()
-        control_layout = QHBoxLayout(control_frame)
+        control_layout = QVBoxLayout(control_frame)
         control_layout.setContentsMargins(0, 4, 0, 0)
-        control_layout.setSpacing(12)
+        control_layout.setSpacing(10)
+
+        # Hàng 1: Các tùy chọn checkbox
+        options_layout = QHBoxLayout()
+        options_layout.setSpacing(16)
 
         self.chk_rename_video = QCheckBox("Đổi tên Video theo nội dung")
         self.chk_rename_video.setChecked(self.config.get("rename_video", True))
@@ -707,24 +945,64 @@ class MainWindow(QMainWindow):
 
         self.chk_subfolder = QCheckBox("📁 Đưa vào thư mục riêng")
         self.chk_subfolder.setChecked(self.config.get("create_subfolder", True))
-        self.chk_subfolder.setToolTip("Tự động tạo thư mục mang tên tiêu đề video và đưa các file thành phẩm vào trong đó")
+        self.chk_subfolder.setToolTip("Tự động tạo thư mục mang tên tiêu đề video và đưa các file thành phẩm vào trong đó (nằm trong thư mục 'Video review' hoặc 'Khác')")
 
         self.chk_metadata = QCheckBox("📝 Lấy file metadata")
         self.chk_metadata.setChecked(self.config.get("create_metadata", True))
         self.chk_metadata.setToolTip("Tự động tạo file metadata.txt chứa thông tin sản phẩm và hashtag Shopee vào thư mục hoàn thành")
 
+        self.chk_subniche = QCheckBox("🏷 Chia nhỏ theo ngành hàng")
+        self.chk_subniche.setChecked(self.config.get("subdivide_niche", False))
+        self.chk_subniche.setToolTip("Tự động phân loại Video Review vào các thư mục con theo ngành hàng (Điện tử - Công nghệ, Gia dụng - Đời sống, Mỹ phẩm - Làm đẹp...)")
+
+        self.chk_auto_clean = QCheckBox("🧹 Tự dọn video 'Khác'")
+        self.chk_auto_clean.setChecked(self.config.get("auto_clean_other", False))
+        self.chk_auto_clean.setToolTip("Tự động chuyển các video phân loại 'Khác' vào Thùng rác (Recycle Bin) ngay sau khi xử lý để tiết kiệm dung lượng ổ cứng")
+
+        self.chk_filter_large_text = QCheckBox("🚫 Lọc tiêu đề/chú thích ngoại ngữ")
+        self.chk_filter_large_text.setChecked(self.config.get("filter_large_text", True))
+        self.chk_filter_large_text.setToolTip("Tự động bỏ qua video có tiêu đề chữ to hoặc chú thích/nhãn giải thích tiếng nước ngoài chèn nổi bật trên màn hình (vẫn giữ lại video nếu chỉ có phụ đề lời thoại nhỏ ở đáy màn hình).")
+
         self.chk_keep_audio = QCheckBox("Giữ lại mp3 tạm")
         self.chk_keep_audio.setChecked(self.config.get("keep_temp_audio", False))
 
-        control_layout.addWidget(self.chk_rename_video)
-        control_layout.addWidget(self.chk_subfolder)
-        control_layout.addWidget(self.chk_metadata)
-        control_layout.addWidget(self.chk_keep_audio)
-        control_layout.addStretch()
+        options_layout.addWidget(self.chk_rename_video)
+        options_layout.addWidget(self.chk_subfolder)
+        options_layout.addWidget(self.chk_metadata)
+        options_layout.addWidget(self.chk_subniche)
+        options_layout.addWidget(self.chk_auto_clean)
+        options_layout.addWidget(self.chk_filter_large_text)
+        options_layout.addWidget(self.chk_keep_audio)
+        options_layout.addStretch()
+        control_layout.addLayout(options_layout)
 
+        # Hàng 2: Các nút hành động
+        btns_layout = QHBoxLayout()
+        btns_layout.setSpacing(10)
 
-        self.btn_open_folder = QPushButton("📂 Mở Thư Mục")
+        self.btn_open_folder = QPushButton("📂 Mở Thư Mục Tổng")
         self.btn_open_folder.clicked.connect(self.open_output_folder)
+
+        self.btn_check_srt = QPushButton("🔍 Kiểm Tra & Sửa Lỗi SRT")
+        self.btn_check_srt.setObjectName("checkSrtBtn")
+        self.btn_check_srt.setToolTip("Tự động rà soát tất cả file SRT trong các thư mục con của thư mục tổng để tìm và sửa sạch các file bị lỗi.")
+        self.btn_check_srt.clicked.connect(self.check_and_fix_srt_action)
+
+        self.btn_delete_khac = QPushButton("🗑 Xóa Thư Mục \"Khác\"")
+        self.btn_delete_khac.setObjectName("deleteKhacBtn")
+        self.btn_delete_khac.setToolTip("Chuyển toàn bộ thư mục 'Khác' vào Thùng rác Windows (Recycle Bin) để dọn dẹp các video không phải review sản phẩm")
+        self.btn_delete_khac.clicked.connect(self.delete_khac_folder)
+
+        self.btn_delete_review = QPushButton("🗑 Xóa Thư Mục \"Video review\"")
+        self.btn_delete_review.setObjectName("deleteReviewBtn")
+        self.btn_delete_review.setToolTip("Chuyển toàn bộ thư mục 'Video review' vào Thùng rác Windows (Recycle Bin)")
+        self.btn_delete_review.clicked.connect(self.delete_review_folder)
+
+        btns_layout.addWidget(self.btn_open_folder)
+        btns_layout.addWidget(self.btn_check_srt)
+        btns_layout.addWidget(self.btn_delete_khac)
+        btns_layout.addWidget(self.btn_delete_review)
+        btns_layout.addStretch()
 
         self.btn_pause = QPushButton("⏸ Tạm Dừng")
         self.btn_pause.setObjectName("pauseBtn")
@@ -740,11 +1018,11 @@ class MainWindow(QMainWindow):
         self.btn_start.setObjectName("primaryBtn")
         self.btn_start.clicked.connect(self.start_processing)
 
-        control_layout.addWidget(self.btn_open_folder)
-        control_layout.addWidget(self.btn_pause)
-        control_layout.addWidget(self.btn_stop)
-        control_layout.addWidget(self.btn_start)
+        btns_layout.addWidget(self.btn_pause)
+        btns_layout.addWidget(self.btn_stop)
+        btns_layout.addWidget(self.btn_start)
 
+        control_layout.addLayout(btns_layout)
         main_layout.addWidget(control_frame)
 
         self.progress_bar = QProgressBar()
@@ -753,10 +1031,19 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         main_layout.addWidget(self.progress_bar)
 
+    def _selected_mode(self) -> str:
+        if self.radio_muse.isChecked():
+            return "muse"
+        if self.radio_parallel.isChecked():
+            return "parallel"
+        if self.radio_api.isChecked():
+            return "api"
+        return "chrome"
+
     def on_mode_changed(self):
-        is_chrome = self.radio_chrome.isChecked()
-        self.chrome_panel.setVisible(is_chrome)
-        self.api_panel.setVisible(not is_chrome)
+        uses_chrome = self._selected_mode() in ("chrome", "muse", "parallel")
+        self.chrome_panel.setVisible(uses_chrome)
+        self.api_panel.setVisible(not uses_chrome)
 
     def check_chrome_status(self):
         try:
@@ -828,15 +1115,20 @@ class MainWindow(QMainWindow):
             self.output_dir_input.setText(dir_path)
 
     def save_settings(self):
-        self.config["mode"] = "chrome" if self.radio_chrome.isChecked() else "api"
+        self.config["mode"] = self._selected_mode()
         try:
             self.config["chrome_port"] = int(self.port_input.text().strip() or "9222")
         except ValueError:
             self.config["chrome_port"] = 9222
         self.config["api_key"] = self.api_input.text().strip()
         self.config["model"] = self.model_combo.currentText()
+        self.config["media_mode"] = "video" if self.radio_media_video.isChecked() else "audio"
         self.config["rename_video"] = self.chk_rename_video.isChecked()
         self.config["create_subfolder"] = self.chk_subfolder.isChecked()
+        self.config["create_metadata"] = self.chk_metadata.isChecked()
+        self.config["subdivide_niche"] = self.chk_subniche.isChecked()
+        self.config["auto_clean_other"] = self.chk_auto_clean.isChecked()
+        self.config["filter_large_text"] = self.chk_filter_large_text.isChecked()
         self.config["keep_temp_audio"] = self.chk_keep_audio.isChecked()
 
         self.config["output_dir"] = self.output_dir_input.text().strip() if self.chk_custom_out.isChecked() else ""
@@ -889,14 +1181,19 @@ class MainWindow(QMainWindow):
         item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         item_status.setForeground(QColor("#94a3b8"))
 
+        item_cat = QTableWidgetItem("Chờ xử lý")
+        item_cat.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        item_cat.setForeground(QColor("#64748b"))
+
         item_title = QTableWidgetItem("")
         item_srt = QTableWidgetItem("")
 
         self.table.setItem(row, 0, item_name)
         self.table.setItem(row, 1, item_size)
         self.table.setItem(row, 2, item_status)
-        self.table.setItem(row, 3, item_title)
-        self.table.setItem(row, 4, item_srt)
+        self.table.setItem(row, 3, item_cat)
+        self.table.setItem(row, 4, item_title)
+        self.table.setItem(row, 5, item_srt)
 
     def clear_file_list(self):
         if self.worker and self.worker.isRunning():
@@ -906,7 +1203,7 @@ class MainWindow(QMainWindow):
 
     def on_table_item_clicked(self, item: QTableWidgetItem):
         row = item.row()
-        srt_item = self.table.item(row, 4)
+        srt_item = self.table.item(row, 5)
         if srt_item and srt_item.text():
             srt_path = srt_item.text()
             if os.path.exists(srt_path):
@@ -918,8 +1215,7 @@ class MainWindow(QMainWindow):
                     self.log_text.append(f"Lỗi đọc preview SRT: {e}")
 
     def start_processing(self):
-        is_chrome = self.radio_chrome.isChecked()
-        mode = "chrome" if is_chrome else "api"
+        mode = self._selected_mode()
 
         try:
             chrome_port = int(self.port_input.text().strip() or "9222")
@@ -933,7 +1229,7 @@ class MainWindow(QMainWindow):
             self.api_input.setFocus()
             return
 
-        if mode == "chrome":
+        if mode in ("chrome", "muse", "parallel"):
             if not is_port_open(chrome_port):
                 reply = QMessageBox.question(
                     self,
@@ -960,7 +1256,11 @@ class MainWindow(QMainWindow):
         self.config["rename_video"] = self.chk_rename_video.isChecked()
         self.config["create_subfolder"] = self.chk_subfolder.isChecked()
         self.config["create_metadata"] = self.chk_metadata.isChecked()
+        self.config["subdivide_niche"] = self.chk_subniche.isChecked()
+        self.config["auto_clean_other"] = self.chk_auto_clean.isChecked()
+        self.config["filter_large_text"] = self.chk_filter_large_text.isChecked()
         self.config["metadata_template"] = self.metadata_edit.toPlainText().strip()
+        self.config["media_mode"] = "video" if self.radio_media_video.isChecked() else "audio"
         self.config["keep_temp_audio"] = self.chk_keep_audio.isChecked()
         self.config["output_dir"] = self.output_dir_input.text().strip() if self.chk_custom_out.isChecked() else ""
         self.config["custom_prompt"] = self.prompt_edit.toPlainText().strip()
@@ -970,7 +1270,7 @@ class MainWindow(QMainWindow):
         tasks = []
         for r in range(self.table.rowCount()):
             status_item = self.table.item(r, 2)
-            if "Hoàn thành" not in status_item.text():
+            if "Hoàn thành" not in status_item.text() and "Đã xóa" not in status_item.text() and "Đã dọn dẹp" not in status_item.text():
                 video_path = self.table.item(r, 0).data(Qt.ItemDataRole.UserRole)
                 tasks.append({"row": r, "video_path": video_path})
 
@@ -989,6 +1289,8 @@ class MainWindow(QMainWindow):
         self.btn_add_files.setEnabled(False)
         self.btn_add_dir.setEnabled(False)
         self.btn_clear_list.setEnabled(False)
+        self.btn_delete_khac.setEnabled(False)
+        self.btn_delete_review.setEnabled(False)
         self.progress_bar.setRange(0, 0)
 
         self.worker = WorkerThread(
@@ -1004,10 +1306,15 @@ class MainWindow(QMainWindow):
             metadata_template=self.metadata_edit.toPlainText().strip(),
             output_dir=out_dir,
             keep_temp_audio=self.chk_keep_audio.isChecked(),
+            media_mode="video" if self.radio_media_video.isChecked() else "audio",
+            subdivide_niche=self.chk_subniche.isChecked(),
+            auto_clean_other=self.chk_auto_clean.isChecked(),
+            filter_large_text=self.chk_filter_large_text.isChecked(),
         )
 
         self.worker.log_signal.connect(self.append_log)
         self.worker.item_updated.connect(self.on_item_updated)
+        self.worker.quota_limit_signal.connect(self.on_quota_limit_reached)
         self.worker.finished_signal.connect(self.on_processing_finished)
         self.worker.start()
 
@@ -1041,39 +1348,106 @@ class MainWindow(QMainWindow):
         sb = self.log_text.verticalScrollBar()
         sb.setValue(sb.maximum())
 
-    @pyqtSlot(int, str, str, str)
-    def on_item_updated(self, row: int, status: str, title: str, srt_path: str):
+    @pyqtSlot(int, str, str, str, str, str, bool)
+    def on_item_updated(
+        self,
+        row: int,
+        status: str,
+        title: str,
+        srt_path: str,
+        category: str,
+        niche: str,
+        auto_cleaned: bool,
+    ):
         if row < self.table.rowCount():
             status_item = self.table.item(row, 2)
             if status_item:
-                status_item.setText(status)
-                if "Hoàn thành" in status:
-                    status_item.setForeground(QColor("#4ade80"))
-                elif "Lỗi" in status:
-                    status_item.setForeground(QColor("#f87171"))
+                if auto_cleaned:
+                    if "Chữ to" in status:
+                        status_item.setText("🚫 Đã xóa (Chữ to)")
+                        status_item.setForeground(QColor("#fbbf24"))
+                        status_item.setToolTip("Video có tiêu đề/phụ đề chữ to tiếng Anh/tiếng Trung/ngoại ngữ trên màn hình và đã được tự động dọn dẹp vào Thùng rác.")
+                    else:
+                        status_item.setText("🧹 Đã dọn dẹp")
+                        status_item.setForeground(QColor("#f87171"))
+                        status_item.setToolTip("Video thuộc nhóm 'Khác' và đã được tự động dọn dẹp vào Thùng rác (Recycle Bin).")
                 else:
-                    status_item.setForeground(QColor("#38bdf8"))
+                    status_item.setText(status)
+                    if "Hoàn thành" in status:
+                        status_item.setForeground(QColor("#4ade80"))
+                    elif "Lỗi" in status:
+                        status_item.setForeground(QColor("#f87171"))
+                    elif "Chữ to" in status or "Hết hạn mức" in status:
+                        status_item.setForeground(QColor("#fbbf24"))
+                    else:
+                        status_item.setForeground(QColor("#38bdf8"))
+
+            if category:
+                cat_item = self.table.item(row, 3)
+                if cat_item:
+                    cat_item.setData(Qt.ItemDataRole.UserRole, category)
+                    cat_item.setData(Qt.ItemDataRole.UserRole + 1, niche)
+                    if category == "REVIEW":
+                        display_text = f"🛍 {niche}" if niche and niche != "Khác" else "🛍 Video Review"
+                        cat_item.setText(display_text)
+                        cat_item.setForeground(QColor("#4ade80"))
+                        cat_item.setToolTip(f"Phân loại: Video Review\nNgành hàng: {niche or 'Chung'}")
+                    else:
+                        cat_item.setText("📁 Khác")
+                        cat_item.setForeground(QColor("#fbbf24"))
+                        cat_item.setToolTip("Phân loại: Video Khác (Không phải review sản phẩm)")
 
             if title:
-                title_item = self.table.item(row, 3)
+                title_item = self.table.item(row, 4)
                 if title_item:
                     title_item.setText(title)
 
             if srt_path:
-                srt_item = self.table.item(row, 4)
+                srt_item = self.table.item(row, 5)
                 if srt_item:
                     srt_item.setText(srt_path)
-                self.last_completed_dir = os.path.dirname(srt_path)
-
                 if os.path.exists(srt_path):
+                    self.last_completed_dir = os.path.dirname(srt_path)
                     try:
                         with open(srt_path, "r", encoding="utf-8-sig") as f:
                             self.srt_preview.setText(f.read())
                     except Exception:
                         pass
 
+    @pyqtSlot(str)
+    def on_quota_limit_reached(self, detail: str):
+        """Hiển thị cảnh báo nổi bật và phát âm thanh khi tài khoản Gemini chạm hạn mức."""
+        try:
+            QApplication.beep()
+            if sys.platform.startswith("win"):
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except Exception:
+            pass
+
+        try:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        except Exception:
+            pass
+
+        QMessageBox.warning(
+            self,
+            "⚠️ Hết Hạn Mức Gemini — Cần Đổi Tài Khoản Google",
+            f"🛑 TÀI KHOẢN GOOGLE GEMINI HIỆN TẠI ĐÃ ĐẠT HẠN MỨC (LIMIT)!\n\n"
+            f"📌 Thông báo từ Gemini:\n{detail}\n\n"
+            f"Tool đã TỰ ĐỘNG DỪNG để tránh chạy lỗi hàng loạt các video còn lại.\n\n"
+            f"👉 Cách tiếp tục cực nhanh:\n"
+            f"1. Trên cửa sổ Chrome, bấm vào ảnh đại diện (góc dưới trái) để thêm/chuyển sang tài khoản Google khác (ví dụ /u/1/app, /u/2/app...).\n"
+            f"2. Giữ tab Gemini của tài khoản mới đang hiển thị trên Chrome (Tool sẽ tự động bám đúng tài khoản mới này!).\n"
+            f"3. Quay lại Tool và bấm nút '🚀 BẮT ĐẦU XỬ LÝ' — Tool sẽ tự động chạy tiếp từ đúng video đang dở (tự bỏ qua các video đã hoàn thành)!",
+        )
+
     @pyqtSlot()
     def on_processing_finished(self):
+        stopped_by_quota = bool(self.worker and getattr(self.worker, "stopped_by_quota", False))
+
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_pause.setEnabled(False)
@@ -1083,24 +1457,463 @@ class MainWindow(QMainWindow):
         self.btn_add_files.setEnabled(True)
         self.btn_add_dir.setEnabled(True)
         self.btn_clear_list.setEnabled(True)
+        self.btn_delete_khac.setEnabled(True)
+        self.btn_delete_review.setEnabled(True)
         self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(100)
+        self.progress_bar.setValue(0 if stopped_by_quota else 100)
+
+        if stopped_by_quota:
+            self.append_log("⏸ TIẾN TRÌNH ĐÃ TẠM DỪNG DO HẾT HẠN MỨC GEMINI. Đổi tài khoản Google xong hãy bấm '🚀 BẮT ĐẦU XỬ LÝ' để chạy tiếp!")
+            return
+
         self.append_log("🏁 TẤT CẢ TIẾN TRÌNH ĐÃ KẾT THÚC.")
+
+        # Tự động rà soát toàn bộ file SRT sau khi hoàn tất danh sách
+        base_dir = self.get_base_output_dir()
+        if base_dir and base_dir.exists():
+            self.append_log(f"\n🔍 Đang tự động kiểm tra chất lượng file SRT sau khi hoàn thành ({base_dir.name})...")
+            try:
+                total, fixed, _ = scan_and_fix_srt_directory(base_dir, log_cb=self.append_log)
+                if fixed > 0:
+                    self.append_log(f"✔ Đã tự động phát hiện và sửa sạch {fixed}/{total} file SRT bị lỗi!")
+                elif total > 0:
+                    self.append_log(f"✔ Đã kiểm tra {total} file SRT: Toàn bộ đều đạt chuẩn 100%.")
+            except Exception as e:
+                self.append_log(f"⚠ Lỗi tự động kiểm tra SRT: {e}")
+
         QMessageBox.information(self, "Hoàn Tất", "Đã hoàn thành toàn bộ danh sách video!")
 
-    def open_output_folder(self):
-        folder_to_open = self.last_completed_dir
-        if not folder_to_open and self.chk_custom_out.isChecked():
-            folder_to_open = self.output_dir_input.text().strip()
-        if not folder_to_open and self.table.rowCount() > 0:
+    def get_base_output_dir(self) -> Optional[Path]:
+        """Xác định thư mục tổng làm việc hiện tại."""
+        # 1. Thư mục xuất tùy chỉnh được chỉ định
+        if self.chk_custom_out.isChecked():
+            out_val = self.output_dir_input.text().strip()
+            if out_val and os.path.exists(out_val):
+                return Path(out_val).resolve()
+
+        # 2. Suy từ đường dẫn vừa hoàn thành gần nhất
+        if self.last_completed_dir and os.path.exists(self.last_completed_dir):
+            p = Path(self.last_completed_dir).resolve()
+            if p.parent.name in ["Video review", "Khác", "Video Review", "Video reivew"]:
+                return p.parent.parent
+            elif p.name in ["Video review", "Khác", "Video Review", "Video reivew"]:
+                return p.parent
+            return p
+
+        # 3. Lấy từ video đầu tiên trong danh sách bảng
+        if self.table.rowCount() > 0:
             first_path = self.table.item(0, 0).data(Qt.ItemDataRole.UserRole)
-            if first_path:
-                folder_to_open = os.path.dirname(first_path)
+            if first_path and os.path.exists(first_path):
+                return Path(first_path).resolve().parent
+
+        return None
+
+    def delete_khac_folder(self):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.warning(self, "Cảnh Báo", "Tiến trình xử lý đang chạy! Vui lòng tạm dừng hoặc dừng hẳn trước khi xóa thư mục.")
+            return
+
+        base_dir = self.get_base_output_dir()
+        if not base_dir or not base_dir.exists():
+            base_dir_str = QFileDialog.getExistingDirectory(self, "Chọn thư mục tổng chứa thư mục 'Khác'")
+            if not base_dir_str:
+                return
+            base_dir = Path(base_dir_str)
+
+        target_dir = None
+        for cand in [base_dir / "Khác", base_dir / "Khac"]:
+            if cand.exists() and cand.is_dir():
+                target_dir = cand
+                break
+
+        if not target_dir or not target_dir.exists():
+            QMessageBox.information(
+                self,
+                "Không Tìm Thấy",
+                f"Thư mục 'Khác' không tồn tại trong thư mục tổng:\n{base_dir}"
+            )
+            return
+
+        files = [f for f in target_dir.rglob("*") if f.is_file()]
+        total_files = len(files)
+        total_size_mb = sum(f.stat().st_size for f in files) / (1024 * 1024)
+
+        reply = QMessageBox.question(
+            self,
+            "Xác Nhận Xóa Thư Mục 'Khác'",
+            f"Bạn có chắc chắn muốn chuyển toàn bộ thư mục 'Khác' vào Thùng rác (Recycle Bin) không?\n\n"
+            f"📁 Đường dẫn: {target_dir}\n"
+            f"📊 Số lượng: {total_files} file (~{total_size_mb:.1f} MB)\n\n"
+            f"♻ Thư mục sẽ được chuyển an toàn vào Thùng rác của Windows, bạn có thể hoàn tác khôi phục lại bất kỳ lúc nào.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if reply == QMessageBox.StandardButton.Yes:
+            try:
+                ok = safe_delete_path(target_dir)
+                if not ok:
+                    raise RuntimeError("safe_delete_path thất bại")
+                self.append_log(f"🗑 Đã chuyển toàn bộ thư mục 'Khác' vào Thùng rác ({total_files} file, {total_size_mb:.1f} MB): {target_dir}")
+                QMessageBox.information(
+                    self,
+                    "Đã Chuyển Vào Thùng Rác",
+                    f"Đã chuyển toàn bộ thư mục 'Khác' vào Thùng rác Windows (Recycle Bin)!\n"
+                    f"Giải phóng {total_size_mb:.1f} MB ({total_files} file).\n"
+                    f"(Bạn có thể mở Thùng rác trên Desktop để khôi phục lại bất cứ lúc nào nếu cần)."
+                )
+            except Exception as e:
+                self.append_log(f"✘ Lỗi khi xóa thư mục 'Khác': {e}")
+                QMessageBox.critical(self, "Lỗi Xóa", f"Không thể xóa thư mục:\n{e}\n\nVui lòng kiểm tra xem có file nào đang được mở bởi ứng dụng khác không.")
+
+    def delete_review_folder(self):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.warning(self, "Cảnh Báo", "Tiến trình xử lý đang chạy! Vui lòng tạm dừng hoặc dừng hẳn trước khi xóa thư mục.")
+            return
+
+        base_dir = self.get_base_output_dir()
+        if not base_dir or not base_dir.exists():
+            base_dir_str = QFileDialog.getExistingDirectory(self, "Chọn thư mục tổng chứa thư mục 'Video review'")
+            if not base_dir_str:
+                return
+            base_dir = Path(base_dir_str)
+
+        target_dir = None
+        for cand in [base_dir / "Video review", base_dir / "Video Review", base_dir / "Video reivew"]:
+            if cand.exists() and cand.is_dir():
+                target_dir = cand
+                break
+
+        if not target_dir or not target_dir.exists():
+            QMessageBox.information(
+                self,
+                "Không Tìm Thấy",
+                f"Thư mục 'Video review' không tồn tại trong thư mục tổng:\n{base_dir}"
+            )
+            return
+
+        files = [f for f in target_dir.rglob("*") if f.is_file()]
+        total_files = len(files)
+        total_size_mb = sum(f.stat().st_size for f in files) / (1024 * 1024)
+
+        reply = QMessageBox.question(
+            self,
+            "Xác Nhận Xóa Thư Mục 'Video review'",
+            f"Bạn có chắc chắn muốn chuyển toàn bộ thư mục 'Video review' vào Thùng rác (Recycle Bin) không?\n\n"
+            f"📁 Đường dẫn: {target_dir}\n"
+            f"📊 Số lượng: {total_files} file (~{total_size_mb:.1f} MB)\n\n"
+            f"♻ Thư mục sẽ được chuyển an toàn vào Thùng rác của Windows, bạn có thể hoàn tác khôi phục lại bất kỳ lúc nào.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if reply == QMessageBox.StandardButton.Yes:
+            try:
+                ok = safe_delete_path(target_dir)
+                if not ok:
+                    raise RuntimeError("safe_delete_path thất bại")
+                self.append_log(f"🗑 Đã chuyển toàn bộ thư mục 'Video review' vào Thùng rác ({total_files} file, {total_size_mb:.1f} MB): {target_dir}")
+                QMessageBox.information(
+                    self,
+                    "Đã Chuyển Vào Thùng Rác",
+                    f"Đã chuyển toàn bộ thư mục 'Video review' vào Thùng rác Windows (Recycle Bin)!\n"
+                    f"Giải phóng {total_size_mb:.1f} MB ({total_files} file).\n"
+                    f"(Bạn có thể mở Thùng rác trên Desktop để khôi phục lại bất cứ lúc nào nếu cần)."
+                )
+            except Exception as e:
+                self.append_log(f"✘ Lỗi khi xóa thư mục 'Video review': {e}")
+                QMessageBox.critical(self, "Lỗi Xóa", f"Không thể xóa thư mục:\n{e}\n\nVui lòng kiểm tra xem có file nào đang được mở bởi ứng dụng khác không.")
+
+    def check_and_fix_srt_action(self):
+        """Rà soát tất cả file SRT trong thư mục tổng và các thư mục con để tìm và sửa lỗi."""
+        base_dir = self.get_base_output_dir()
+        target_dir = None
+
+        if base_dir and base_dir.exists():
+            res = QMessageBox.question(
+                self,
+                "Xác Nhận Thư Mục Quét",
+                f"Bạn có muốn rà soát và sửa file SRT trong thư mục hiện tại:\n\n📁 {base_dir}\n\n(Bấm 'Yes' để quét thư mục này, 'No' để chọn thư mục khác).",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if res == QMessageBox.StandardButton.Yes:
+                target_dir = base_dir
+            elif res == QMessageBox.StandardButton.No:
+                chosen = QFileDialog.getExistingDirectory(self, "Chọn Thư Mục Cần Kiểm Tra & Sửa Lỗi SRT", str(base_dir))
+                if chosen:
+                    target_dir = Path(chosen)
+            else:
+                return
+        else:
+            chosen = QFileDialog.getExistingDirectory(self, "Chọn Thư Mục Cần Kiểm Tra & Sửa Lỗi SRT")
+            if chosen:
+                target_dir = Path(chosen)
+
+        if not target_dir or not target_dir.exists():
+            return
+
+        self.append_log("\n=======================================================")
+        self.append_log("🔍 BẮT ĐẦU RÀ SOÁT & KIỂM TRA TOÀN BỘ FILE SRT")
+        self.append_log(f"📁 Thư mục: {target_dir}")
+        self.append_log("=======================================================")
+
+        total, fixed, details = scan_and_fix_srt_directory(target_dir, log_cb=self.append_log)
+
+        if total == 0:
+            QMessageBox.information(self, "Thông Báo", f"Không tìm thấy file .srt nào trong thư mục:\n{target_dir}")
+            return
+
+        if fixed > 0:
+            msg = (
+                f"🎉 Đã hoàn tất rà soát & sửa lỗi!\n\n"
+                f"- Tổng số file SRT đã quét: {total} file\n"
+                f"- Số file phát hiện lỗi: {fixed} file\n"
+                f"- Số file đã sửa sạch: {fixed} file\n\n"
+                f"Tất cả các file phụ đề đã được chuẩn hóa đẹp đẽ!"
+            )
+            QMessageBox.information(self, "Sửa Lỗi Thành Công", msg)
+        else:
+            QMessageBox.information(
+                self,
+                "Kiểm Tra Hoàn Tất",
+                f"✔ Tuyệt vời!\n\nĐã kiểm tra {total} file SRT trong thư mục.\nTất cả file đều đạt chuẩn 100%, không phát hiện bất kỳ lỗi nào.",
+            )
+
+    def open_output_folder(self):
+        folder_to_open = self.get_base_output_dir()
+        if not folder_to_open or not folder_to_open.exists():
+            if self.last_completed_dir and os.path.exists(self.last_completed_dir):
+                folder_to_open = Path(self.last_completed_dir)
 
         if folder_to_open and os.path.exists(folder_to_open):
-            os.startfile(folder_to_open)
+            os.startfile(str(folder_to_open))
         else:
             QMessageBox.information(self, "Thông báo", "Chưa có thư mục nào để mở.")
+
+    def show_table_context_menu(self, pos: QPoint):
+        row = self.table.rowAt(pos.y())
+        if row < 0:
+            return
+
+        self.table.selectRow(row)
+        cat_item = self.table.item(row, 3)
+        current_cat = cat_item.data(Qt.ItemDataRole.UserRole) if cat_item else ""
+        if not current_cat:
+            cat_text = cat_item.text() if cat_item else ""
+            if "Review" in cat_text:
+                current_cat = "REVIEW"
+            elif "Khác" in cat_text:
+                current_cat = "KHAC"
+
+        status_item = self.table.item(row, 2)
+        status_text = status_item.text() if status_item else ""
+        is_done = "Hoàn thành" in status_text or "Đã dọn" in status_text
+
+        menu = QMenu(self)
+
+        # 1. Action: Chuyển sang Video review
+        act_to_review = QAction("🛍 Chuyển sang 'Video review'", self)
+        act_to_review.setEnabled(is_done and current_cat != "REVIEW")
+        act_to_review.triggered.connect(lambda: self.change_item_category(row, "REVIEW"))
+        menu.addAction(act_to_review)
+
+        # 2. Action: Chuyển sang Khác
+        act_to_khac = QAction("📁 Chuyển sang 'Khác'", self)
+        act_to_khac.setEnabled(is_done and current_cat != "KHAC")
+        act_to_khac.triggered.connect(lambda: self.change_item_category(row, "KHAC"))
+        menu.addAction(act_to_khac)
+
+        menu.addSeparator()
+
+        # 3. Action: Mở thư mục chứa file
+        act_open_folder = QAction("📂 Mở thư mục chứa file", self)
+        act_open_folder.triggered.connect(lambda: self.open_item_folder(row))
+        menu.addAction(act_open_folder)
+
+        # 4. Action: Xem trước phụ đề
+        srt_item = self.table.item(row, 5)
+        has_srt = bool(srt_item and srt_item.text() and os.path.exists(srt_item.text()))
+        act_view_srt = QAction("📄 Xem trước phụ đề (.srt)", self)
+        act_view_srt.setEnabled(has_srt)
+        act_view_srt.triggered.connect(lambda: self.preview_item_srt(row))
+        menu.addAction(act_view_srt)
+
+        menu.addSeparator()
+
+        # 5. Action: Xóa video này (Recycle Bin)
+        act_delete_item = QAction("🗑 Xóa video này (Chuyển vào Thùng rác)", self)
+        act_delete_item.triggered.connect(lambda: self.delete_single_item(row))
+        menu.addAction(act_delete_item)
+
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def change_item_category(self, row: int, target_category: str):
+        srt_item = self.table.item(row, 5)
+        cat_item = self.table.item(row, 3)
+
+        if not srt_item or not srt_item.text():
+            QMessageBox.warning(self, "Không Thể Chuyển", "Video này chưa có file phụ đề/thành phẩm để chuyển.")
+            return
+
+        current_srt = Path(srt_item.text())
+        if not current_srt.exists():
+            QMessageBox.warning(self, "Không Tìm Thấy File", f"File phụ đề không còn tồn tại trên đĩa:\n{current_srt}")
+            return
+
+        current_dir = current_srt.parent
+        is_subfolder_mode = current_dir.name not in ["Khác", "Khac", "Video review", "Video Review", "Video reivew"]
+
+        # Tìm thư mục cha (base_dir)
+        if is_subfolder_mode:
+            parent = current_dir.parent
+            if parent.name in ["Khác", "Khac", "Video review", "Video Review", "Video reivew"]:
+                base_dir = parent.parent
+            elif parent.parent.name in ["Video review", "Video Review", "Video reivew"]:
+                base_dir = parent.parent.parent
+            else:
+                base_dir = parent
+        else:
+            base_dir = current_dir.parent
+
+        niche = cat_item.data(Qt.ItemDataRole.UserRole + 1) or "Sản phẩm khác"
+        if not niche or niche == "Khác":
+            niche = "Sản phẩm khác"
+
+        if target_category == "REVIEW":
+            if self.chk_subniche.isChecked() and niche:
+                target_group_dir = base_dir / "Video review" / niche
+            else:
+                target_group_dir = base_dir / "Video review"
+        else:
+            target_group_dir = base_dir / "Khác"
+
+        target_group_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            if is_subfolder_mode:
+                dest_dir = target_group_dir / current_dir.name
+                if dest_dir.exists() and dest_dir != current_dir:
+                    dest_dir = target_group_dir / f"{current_dir.name}_{int(time.time())}"
+
+                shutil.move(str(current_dir), str(dest_dir))
+                new_srt_path = dest_dir / current_srt.name
+                self.append_log(f"📦 Đã di chuyển thư mục sang '{target_group_dir.name}': {dest_dir}")
+            else:
+                stem = current_srt.stem
+                new_srt_path = target_group_dir / current_srt.name
+                for f in current_dir.glob(f"{stem}*"):
+                    if f.is_file():
+                        shutil.move(str(f), str(target_group_dir / f.name))
+                self.append_log(f"📦 Đã di chuyển các file sang '{target_group_dir.name}': {target_group_dir}")
+
+            srt_item.setText(str(new_srt_path))
+            cat_item.setData(Qt.ItemDataRole.UserRole, target_category)
+            if target_category == "REVIEW":
+                display_text = f"🛍 {niche}" if niche and niche != "Khác" else "🛍 Video Review"
+                cat_item.setText(display_text)
+                cat_item.setForeground(QColor("#4ade80"))
+                cat_item.setToolTip(f"Phân loại: Video Review (Thủ công)\nNgành hàng: {niche}")
+            else:
+                cat_item.setText("📁 Khác")
+                cat_item.setForeground(QColor("#fbbf24"))
+                cat_item.setToolTip("Phân loại: Video Khác (Thủ công)")
+
+            self.last_completed_dir = str(new_srt_path.parent)
+            QMessageBox.information(
+                self,
+                "Thành Công",
+                f"Đã chuyển video sang nhóm: {'🛍 Video review' if target_category == 'REVIEW' else '📁 Khác'}\n"
+                f"Vị trí mới: {new_srt_path.parent}"
+            )
+        except Exception as e:
+            self.append_log(f"✘ Lỗi khi di chuyển thư mục/file: {e}")
+            QMessageBox.critical(self, "Lỗi Di Chuyển", f"Không thể di chuyển file/thư mục:\n{e}")
+
+    def delete_single_item(self, row: int):
+        srt_item = self.table.item(row, 5)
+        title_item = self.table.item(row, 4)
+        name_item = self.table.item(row, 0)
+        status_item = self.table.item(row, 2)
+
+        video_name = title_item.text() if (title_item and title_item.text()) else (name_item.text() if name_item else "")
+        srt_path_str = srt_item.text() if srt_item else ""
+
+        reply = QMessageBox.question(
+            self,
+            "Xác Nhận Xóa Video Vào Thùng Rác",
+            f"Bạn có chắc chắn muốn chuyển video '{video_name}' vào Thùng rác (Recycle Bin)?\n\n"
+            f"♻ File/Thư mục sẽ được chuyển an toàn vào Thùng rác của Windows, bạn có thể khôi phục lại bất kỳ lúc nào.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        deleted_paths = []
+        try:
+            if srt_path_str and os.path.exists(srt_path_str):
+                srt_path = Path(srt_path_str)
+                parent_dir = srt_path.parent
+                if parent_dir.name not in ["Khác", "Khac", "Video review", "Video Review", "Video reivew"]:
+                    safe_delete_path(parent_dir)
+                    deleted_paths.append(str(parent_dir))
+                else:
+                    stem = srt_path.stem
+                    for f in parent_dir.glob(f"{stem}*"):
+                        if f.is_file():
+                            safe_delete_path(f)
+                            deleted_paths.append(str(f))
+
+            orig_path = name_item.data(Qt.ItemDataRole.UserRole) if name_item else None
+            if orig_path and os.path.exists(orig_path):
+                safe_delete_path(orig_path)
+                deleted_paths.append(str(orig_path))
+
+            if deleted_paths:
+                self.append_log(f"🗑 Đã chuyển vào Thùng rác video '{video_name}':\n  " + "\n  ".join(deleted_paths))
+                if status_item:
+                    status_item.setText("🗑 Đã vào Thùng rác")
+                    status_item.setForeground(QColor("#94a3b8"))
+                if srt_item:
+                    srt_item.setText("")
+                QMessageBox.information(
+                    self,
+                    "Đã Xóa Vào Thùng Rác",
+                    f"Đã chuyển video '{video_name}' và các file liên quan vào Thùng rác (Recycle Bin) thành công!"
+                )
+            else:
+                QMessageBox.information(self, "Thông Báo", "Không tìm thấy file nào trên đĩa để xóa.")
+        except Exception as e:
+            self.append_log(f"✘ Lỗi khi xóa video '{video_name}': {e}")
+            QMessageBox.critical(self, "Lỗi Xóa", f"Không thể xóa video:\n{e}")
+
+    def open_item_folder(self, row: int):
+        srt_item = self.table.item(row, 5)
+        if srt_item and srt_item.text() and os.path.exists(srt_item.text()):
+            folder = os.path.dirname(srt_item.text())
+            if os.path.exists(folder):
+                os.startfile(folder)
+                return
+
+        name_item = self.table.item(row, 0)
+        if name_item:
+            vpath = name_item.data(Qt.ItemDataRole.UserRole)
+            if vpath and os.path.exists(vpath):
+                os.startfile(os.path.dirname(vpath))
+                return
+
+        QMessageBox.information(self, "Thông Báo", "Chưa tìm thấy thư mục để mở.")
+
+    def preview_item_srt(self, row: int):
+        srt_item = self.table.item(row, 5)
+        if srt_item and srt_item.text() and os.path.exists(srt_item.text()):
+            try:
+                with open(srt_item.text(), "r", encoding="utf-8-sig") as f:
+                    self.srt_preview.setText(f.read())
+                    self.tabs.setCurrentIndex(1)
+            except Exception as e:
+                self.append_log(f"Lỗi đọc preview SRT: {e}")
 
 
 def main():

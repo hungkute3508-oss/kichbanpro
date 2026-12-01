@@ -18,11 +18,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "chrome_port": 9222,
     "api_key": "",
     "model": "gemini-2.5-flash",
+    "media_mode": "video",  # "video" (Xem hình ảnh + âm thanh - Khớp timeline 100%) hoặc "audio" (Chỉ MP3 - Siêu tốc)
     "rename_video": True,
     "create_subfolder": True,
     "create_metadata": True,
     "metadata_template": DEFAULT_METADATA_TEMPLATE,
     "keep_temp_audio": False,
+    "subdivide_niche": False,
+    "auto_clean_other": False,
+    "filter_large_text": True,
     "output_dir": "",
     "custom_prompt": DEFAULT_PROMPT,
 }

@@ -1,3 +1,5 @@
+# -*- coding: utf-8 -*-
+import json
 import os
 import shutil
 import subprocess
@@ -31,8 +33,8 @@ def main():
     if target_dist.exists():
         shutil.rmtree(target_dist, ignore_errors=True)
 
-    # 2. Chạy PyInstaller
-    print("\n2. Đang biên dịch ứng dụng bằng PyInstaller (PyQt6 + Playwright + Gemini)...")
+    # 2. Chạy PyInstaller (Bản siêu nhẹ: Đã loại bỏ hoàn toàn OpenCV & RapidOCR)
+    print("\n2. Đang biên dịch ứng dụng siêu nhẹ bằng PyInstaller (PyQt6 + Playwright + Gemini)...")
     cmd = [
         sys.executable,
         "-m",
@@ -44,8 +46,7 @@ def main():
         "--noconfirm",
         "--collect-all", "playwright",
         "--collect-all", "PyQt6",
-        "--hidden-import", "google.genai",
-        "--hidden-import", "google.genai.types",
+        "--collect-all", "google.genai",
         "--hidden-import", "colorama",
         str(base_dir / "main.py"),
     ]
@@ -62,54 +63,98 @@ def main():
 
     print(f"✔ Biên dịch PyInstaller thành công vào: {target_dist}")
 
-    # 3. Tích hợp FFmpeg và FFprobe vào gói ứng dụng
-    print("\n3. Đang tích hợp FFmpeg & FFprobe portable...")
+    # 3. Tích hợp FFmpeg và FFprobe vào gói ứng dụng (đặt gọn trong thư mục _internal)
+    print("\n3. Đang tích hợp FFmpeg & FFprobe portable vào thư mục _internal...")
     ffmpeg_source = r"C:\Users\Hung\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg.Essentials_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1.1-essentials_build\bin"
     ff_bin = Path(ffmpeg_source)
+    internal_dir = target_dist / "_internal"
+    internal_dir.mkdir(parents=True, exist_ok=True)
 
     for bname in ["ffmpeg.exe", "ffprobe.exe"]:
         src_file = ff_bin / bname
-        if src_file.exists():
-            dst_file = target_dist / bname
-            print(f"-> Sao chép {bname} ({src_file.stat().st_size // (1024*1024)} MB)...")
-            shutil.copy2(str(src_file), str(dst_file))
-        else:
-            print(f"⚠ Cảnh báo: Không tìm thấy {src_file}, kiểm tra PATH...")
-            # Thử tìm trên PATH
+        if not src_file.exists():
             found = shutil.which(bname.replace(".exe", ""))
             if found:
-                print(f"-> Sao chép {bname} từ PATH: {found}...")
-                shutil.copy2(found, str(target_dist / bname))
+                src_file = Path(found)
 
-    # 4. Sao chép các tệp cấu hình và tệp bổ trợ
-    print("\n4. Sao chép tệp cấu hình và kịch bản hỗ trợ...")
-    for aux_file in ["config.json", "start_chrome_debug.bat"]:
-        src = base_dir / aux_file
-        if src.exists():
-            shutil.copy2(str(src), str(target_dist / aux_file))
-            print(f"-> Đã sao chép: {aux_file}")
+        if src_file.exists():
+            print(f"-> Sao chép {bname} vào _internal ({src_file.stat().st_size // (1024*1024)} MB)...")
+            shutil.copy2(str(src_file), str(internal_dir / bname))
+        else:
+            print(f"⚠ Cảnh báo: Không tìm thấy {bname}!")
 
-    # 5. Tạo tệp Hướng dẫn sử dụng nhanh
+    # 4. Sao chép và làm sạch tệp cấu hình
+    print("\n4. Chuẩn bị tệp cấu hình và script hỗ trợ...")
+    src_cfg = base_dir / "config.json"
+    if src_cfg.exists():
+        try:
+            with open(src_cfg, "r", encoding="utf-8") as f:
+                cfg_data = json.load(f)
+            # Xóa đường dẫn cứng máy hiện tại để người dùng máy khác không bị lỗi thư mục
+            cfg_data["output_dir"] = ""
+            with open(target_dist / "config.json", "w", encoding="utf-8") as f:
+                json.dump(cfg_data, f, ensure_ascii=False, indent=2)
+            print("-> Đã sao chép và chuẩn hóa: config.json (output_dir mặc định theo video)")
+        except Exception as e:
+            print(f"⚠ Lỗi sao chép config.json: {e}")
+            shutil.copy2(str(src_cfg), str(target_dist / "config.json"))
+
+    src_bat = base_dir / "start_chrome_debug.bat"
+    if src_bat.exists():
+        shutil.copy2(str(src_bat), str(target_dist / "start_chrome_debug.bat"))
+        print("-> Đã sao chép: start_chrome_debug.bat")
+
+    # 5. Tạo tệp Hướng dẫn sử dụng chi tiết
     readme_content = """================================================================================
 🎬 AI VIDEO TRANSCRIBER & SUBTITLE AUTO-RENAMER (PORTABLE PACKAGE)
 ================================================================================
 
-1. CÁCH SỬ DỤNG:
-   - Khởi chạy chương trình: Nhấp đúp vào file `AI_Video_Transcriber.exe`.
-   - Giao diện đồ họa (GUI) sẽ xuất hiện ngay lập tức.
+I. YÊU CẦU HỆ THỐNG:
+   - Hệ điều hành: Windows 10 hoặc Windows 11 (64-bit).
+   - Đã cài đặt trình duyệt Google Chrome (nếu dùng chế độ Chrome Remote Debug).
+   - KHÔNG cần cài đặt Python, FFmpeg hay bất kỳ thư viện ngoài nào (Đã tích hợp trọn gói).
 
-2. CÁC TÍNH NĂNG ĐÃ TÍCH HỢP SẴN:
-   - Tích hợp sẵn FFmpeg & FFprobe (không cần cài đặt thêm phần mềm phụ trợ).
-   - Tự động điều khiển Chrome Remote Debugging (port 9222) mà không cần API Key.
-   - Hỗ trợ nhập Google Gemini API Key nếu muốn chạy ẩn qua API.
-   - Tự động bóc băng âm thanh, tạo phụ đề .srt, đổi tên video và tạo file metadata Shopee.
+II. CÁCH KHỞI CHẠY CHƯƠNG TRÌNH:
+   - Nhấp đúp vào file `AI_Video_Transcriber.exe` để mở giao diện chương trình.
+   - Giao diện đồ họa (GUI) trực quan sẽ xuất hiện ngay lập tức.
 
-3. KẾT NỐI CHROME DEBUG:
-   - Nhấp đúp vào `start_chrome_debug.bat` (hoặc bấm nút "Mở Chrome Debug" trên ứng dụng).
-   - Mở sẵn tab https://gemini.google.com và đăng nhập tài khoản Google của bạn.
-   - Bấm "Bắt đầu xử lý" trên tool để tự động hóa toàn bộ quy trình.
+III. CÁC TÍNH NĂNG MỚI ĐƯỢC TỐI ƯU SẴN:
+   1. Đẩy cả Video Preview lên Gemini:
+      - Tự động nén video sang bản AI Preview siêu nhẹ (480p, ~8-15MB), upload siêu tốc chỉ 1-2 giây.
+      - Gemini nhìn rõ toàn bộ hình ảnh, diễn biến thao tác (mở hộp, test tính năng...) và đọc chữ trên màn hình.
+      - Kịch bản phụ đề SRT khớp 100% với từng giây của video, câu văn chuẩn nhịp nói 2.5 - 3 từ/giây.
+   2. Bộ 3 tiêu chí tự động lọc & xóa video khỏi thư mục tổng:
+      - Tự động xóa video KHÔNG PHẢI nội dung review, giới thiệu, hướng dẫn, trải nghiệm sản phẩm hoặc mẹo vặt.
+      - Tự động xóa video CÓ DÍNH WATERMARK, ID Douyin/TikTok, logo kênh của tác giả.
+      - Tự động xóa video CÓ TIÊU ĐỀ TO / CHÚ THÍCH NGOẠI NGỮ nổi bật trên màn hình (chỉ có phụ đề lời thoại nhỏ ở đáy màn hình thì vẫn giữ lại bình thường).
+      (Chấp nhận cả video có khuôn mặt người xuất hiện lẫn video chỉ quay bàn tay thao tác).
+   3. Văn phong Reviewer TikTok / Shopee Video thuần Việt:
+      - Xóa sạch mùi dịch thô cứng, dịch máy móc hoặc từ ngữ Hán Việt gượng gạo.
+   4. Tự động dùng tab "Nhiệm vụ" (Tasks) trên Gemini Web & Kiểm tra sửa lỗi SRT:
+      - Tự động chuyển sang tab "Nhiệm vụ" thay vì "Cuộc trò chuyện" sau mỗi lần làm mới phiên.
+      - Tự động rà soát & có nút "Kiểm Tra & Sửa Lỗi SRT" để đảm bảo 100% file phụ đề chuẩn định dạng SubRip.
+   5. Tự động tạo bộ file hỗ trợ đăng bài (khi bật "Tạo file metadata"):
+      - `metadata.txt`: Mô tả + hashtag chuẩn SEO.
+      - `Comment.txt`: Gồm 2 phần (Nội dung bình luận ghim bám sát kịch bản + mục Link sản phẩm để điền nhiều link).
+      - `Thumbnail.txt`: Gợi ý 3-4 tiêu đề thumbnail tinh gọn (6-10 từ), bám sát kịch bản để đọc kịp trong 3-5 giây đầu.
+      - `Sản phẩm.txt`: Gợi ý tên 1 hoặc nhiều sản phẩm trong video dưới dạng từ khóa dễ tìm trên Shopee / TikTok Shop.
+      - `Subinfor.txt`: Nhận biết video có sub cứng hay không cùng vị trí, tọa độ % khung hình và kích thước ước lượng.
 
-Chúc bạn có những trải nghiệm tuyệt vời!
+   6. Hỗ trợ đa kênh AI (Gemini, Muse AI, và Song Song x2 tốc độ):
+      - Có thể chạy riêng Gemini, riêng Muse AI (https://muse.ai/), hoặc bật chế độ Song Song để 2 kênh tự động lấy video từ hàng đợi chung xử lý cùng lúc.
+
+IV. HƯỚNG DẪN KẾT NỐI AI:
+   ▶ Cách 1: Dùng Chrome Debug (Gemini / Muse AI / Song Song - KHÔNG CẦN API KEY):
+      1. Bấm nút "Mở Chrome Debug (Port 9222)" trên giao diện tool (hoặc nhấp đúp file `start_chrome_debug.bat`).
+      2. Đăng nhập sẵn https://gemini.google.com và/hoặc https://muse.ai/ trên trình duyệt Chrome vừa mở.
+      3. Chọn chế độ mong muốn (Gemini / Muse AI / Song Song), thêm video rồi bấm "Bắt Đầu Xử Lý".
+   
+   ▶ Cách 2: Dùng Gemini API Key (Chạy ngầm tốc độ cao):
+      1. Chọn chế độ "Dùng Gemini API Key".
+      2. Nhập API Key Google Gemini của bạn và bấm "Lưu Key".
+      3. Bấm "Bắt Đầu Xử Lý".
+
+Chúc bạn sản xuất được nhiều video triệu view và chuyển đổi đơn hàng bùng nổ!
 ================================================================================
 """
     readme_path = target_dist / "HUONG_DAN_SU_DUNG.txt"
@@ -117,9 +162,12 @@ Chúc bạn có những trải nghiệm tuyệt vời!
         f.write(readme_content)
     print("-> Đã tạo: HUONG_DAN_SU_DUNG.txt")
 
-    # 6. Tạo file nén Portable ZIP để dễ dàng chia sẻ hoặc sao lưu
-    print("\n5. Đang nén thành tệp Portable ZIP...")
-    zip_path = dist_dir / "AI_Video_Transcriber_v1.0_Portable.zip"
+    # 6. Tạo file nén Portable ZIP để mang sang máy khác
+    print("\n5. Đang nén toàn bộ thư mục thành tệp Portable ZIP (vui lòng đợi vài giây)...")
+    zip_path = dist_dir / "AI_Video_Transcriber_Portable.zip"
+    if zip_path.exists():
+        zip_path.unlink()
+
     with zipfile.ZipFile(str(zip_path), "w", zipfile.ZIP_DEFLATED) as zf:
         for root, dirs, files in os.walk(target_dist):
             for file in files:
@@ -128,12 +176,12 @@ Chúc bạn có những trải nghiệm tuyệt vời!
                 zf.write(str(full_path), str(rel_path))
 
     zip_size_mb = zip_path.stat().st_size / (1024 * 1024)
-    print(f"✔ Đã tạo file nén: {zip_path.name} ({zip_size_mb:.1f} MB)")
+    print(f"✔ Đã tạo file nén hoàn chỉnh: {zip_path.name} ({zip_size_mb:.1f} MB)")
 
     print("\n==================================================")
-    print("🎉 HOÀN TẤT ĐÓNG GÓI HOÀN CHỈNH!")
-    print(f"📁 Thư mục ứng dụng: {target_dist}")
-    print(f"📦 File nén chia sẻ: {zip_path}")
+    print("🎉 ĐÓNG GÓI PORTABLE HOÀN TẤT!")
+    print(f"📁 Thư mục ứng dụng đã giải nén: {target_dist}")
+    print(f"📦 File ZIP để copy sang máy khác : {zip_path}")
     print("==================================================")
 
 if __name__ == "__main__":

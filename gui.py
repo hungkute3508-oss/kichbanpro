@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -55,6 +56,7 @@ from config import load_config, save_config
 from core import (
     DEFAULT_METADATA_TEMPLATE,
     DEFAULT_PROMPT,
+    PROMPT_PRESETS,
     GeminiQuotaLimitError,
     check_srt_issues,
     process_single_video,
@@ -625,6 +627,70 @@ class WorkerThread(QThread):
         self.finished_signal.emit()
 
 
+class ThumbnailFixWorker(QThread):
+    log_signal = pyqtSignal(str)
+    item_updated = pyqtSignal(int, str)  # row, status
+    finished_signal = pyqtSignal()
+
+    def __init__(
+        self,
+        items: List[dict],
+        chrome_port: int,
+        custom_prompt: str,
+        use_title_txt: bool = True,
+    ):
+        super().__init__()
+        self.items = items
+        self.chrome_port = chrome_port
+        self.custom_prompt = custom_prompt
+        self.use_title_txt = use_title_txt
+        self.is_running = True
+
+    def stop(self):
+        self.is_running = False
+
+    def run(self):
+        from muse_controller import fix_thumbnail_via_muse
+
+        for idx, item in enumerate(self.items):
+            if not self.is_running:
+                break
+            row = item["row"]
+            img_path = item["image_path"]
+            title_hint = item.get("title_hint", "") if self.use_title_txt else ""
+            name = os.path.basename(img_path)
+            folder_name = os.path.basename(os.path.dirname(img_path))
+
+            self.item_updated.emit(row, "⏳ Đang sửa...")
+            self.log_signal.emit(f"\n🖼 [{idx + 1}/{len(self.items)}] Đang sửa ảnh: {folder_name}/{name}")
+
+            def log_cb(msg: str):
+                self.log_signal.emit(f"[{folder_name}] {msg}")
+
+            try:
+                need_fresh = (idx > 0 and idx % 15 == 0)
+                new_path = fix_thumbnail_via_muse(
+                    image_path=img_path,
+                    port=self.chrome_port,
+                    custom_prompt=self.custom_prompt,
+                    title_hint=title_hint,
+                    log_cb=log_cb,
+                    force_fresh_tab=need_fresh,
+                    is_cancelled=lambda: not self.is_running,
+                )
+                self.item_updated.emit(row, "✔ Đã thay thế")
+                self.log_signal.emit(f"✔ Đã thay thế xong: {new_path}")
+            except InterruptedError:
+                self.item_updated.emit(row, "⏸ Đã dừng")
+                self.log_signal.emit("⏹ Đã dừng tiến trình sửa thumbnail.")
+                break
+            except Exception as e:
+                self.item_updated.emit(row, f"✘ Lỗi: {str(e)[:40]}")
+                self.log_signal.emit(f"✘ Lỗi sửa ảnh {folder_name}/{name}: {e}")
+
+        self.finished_signal.emit()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -634,6 +700,7 @@ class MainWindow(QMainWindow):
 
         self.config = load_config()
         self.worker: Optional[WorkerThread] = None
+        self.thumb_worker: Optional[ThumbnailFixWorker] = None
         self.last_completed_dir: Optional[str] = None
 
         self.setup_ui()
@@ -641,10 +708,14 @@ class MainWindow(QMainWindow):
         self.check_chrome_status()
 
     def setup_ui(self):
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(18, 18, 18, 18)
+        self.root_tabs = QTabWidget()
+        self.setCentralWidget(self.root_tabs)
+
+        video_tab = QWidget()
+        self.root_tabs.addTab(video_tab, "🎬 Xử Lý Video & Kịch Bản")
+
+        main_layout = QVBoxLayout(video_tab)
+        main_layout.setContentsMargins(16, 14, 16, 14)
         main_layout.setSpacing(12)
 
         # 1. HEADER
@@ -891,18 +962,37 @@ class MainWindow(QMainWindow):
         # Tab 3: Prompt Editor
         prompt_widget = QWidget()
         p_layout = QVBoxLayout(prompt_widget)
-        p_label = QLabel("Tùy biến câu lệnh (Prompt) gửi lên Gemini (Có thể thêm yêu cầu dịch thuật hoặc phong cách):")
+
+        preset_bar = QHBoxLayout()
+        preset_lbl = QLabel("🎯 Chủ đề Prompt:")
+        preset_lbl.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        self.prompt_preset_combo = QComboBox()
+        self._populate_preset_combo()
+        self.prompt_preset_combo.currentTextChanged.connect(self.on_preset_changed)
+
+        self.btn_save_preset = QPushButton("💾 Lưu Preset Mới")
+        self.btn_save_preset.clicked.connect(self.save_new_preset)
+
+        self.btn_delete_preset = QPushButton("🗑 Xóa Preset")
+        self.btn_delete_preset.clicked.connect(self.delete_selected_preset)
+
+        btn_reset_prompt = QPushButton("Khôi phục Mặc Định")
+        btn_reset_prompt.clicked.connect(self.reset_current_preset_prompt)
+
+        preset_bar.addWidget(preset_lbl)
+        preset_bar.addWidget(self.prompt_preset_combo, 1)
+        preset_bar.addWidget(self.btn_save_preset)
+        preset_bar.addWidget(self.btn_delete_preset)
+        preset_bar.addWidget(btn_reset_prompt)
+
         self.prompt_edit = QTextEdit()
         self.prompt_edit.setText(self.config.get("custom_prompt", DEFAULT_PROMPT))
         self.prompt_edit.setStyleSheet("font-family: Consolas, monospace; font-size: 12px;")
 
-        btn_reset_prompt = QPushButton("Khôi phục Prompt Mặc Định")
-        btn_reset_prompt.clicked.connect(lambda: self.prompt_edit.setText(DEFAULT_PROMPT))
-
-        p_layout.addWidget(p_label)
+        p_layout.addLayout(preset_bar)
         p_layout.addWidget(self.prompt_edit)
-        p_layout.addWidget(btn_reset_prompt, alignment=Qt.AlignmentFlag.AlignRight)
         self.tabs.addTab(prompt_widget, "⚙ Cấu Hình Prompt")
+        self._update_delete_preset_btn()
 
         # Tab 4: Metadata Template Editor
         meta_widget = QWidget()
@@ -1031,6 +1121,261 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         main_layout.addWidget(self.progress_bar)
 
+        self._setup_thumbnail_fix_tab()
+
+    def _setup_thumbnail_fix_tab(self):
+        """Thiết lập tab riêng để quét và sửa hàng loạt ảnh Thumbnail bằng Muse AI."""
+        from muse_controller import DEFAULT_THUMBNAIL_FIX_PROMPT
+
+        thumb_tab = QWidget()
+        self.root_tabs.addTab(thumb_tab, "🖼 Sửa Ảnh Thumbnail (Muse AI)")
+        layout = QVBoxLayout(thumb_tab)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        # 1. Chọn thư mục tổng
+        dir_group = QGroupBox("Thư Mục Tổng Chứa Video / Ảnh Thumbnail")
+        dir_layout = QHBoxLayout(dir_group)
+        dir_layout.setSpacing(10)
+
+        self.thumb_dir_input = QLineEdit()
+        self.thumb_dir_input.setPlaceholderText("Chọn thư mục tổng (tool sẽ tự quét toàn bộ ảnh Thumbnail.* bên trong các thư mục con)...")
+
+        self.btn_thumb_browse = QPushButton("📁 Chọn Thư Mục Tổng...")
+        self.btn_thumb_browse.clicked.connect(self.browse_thumb_dir)
+
+        self.btn_thumb_scan = QPushButton("🔍 Quét Ảnh Thumbnail")
+        self.btn_thumb_scan.setObjectName("chromeBtn")
+        self.btn_thumb_scan.clicked.connect(self.scan_thumb_dir)
+
+        dir_layout.addWidget(self.thumb_dir_input, 1)
+        dir_layout.addWidget(self.btn_thumb_browse)
+        dir_layout.addWidget(self.btn_thumb_scan)
+        layout.addWidget(dir_group)
+
+        # 2. Bảng danh sách ảnh + Khung Prompt & Log
+        splitter = QSplitter(Qt.Orientation.Vertical)
+
+        self.thumb_table = QTableWidget()
+        self.thumb_table.setColumnCount(4)
+        self.thumb_table.setHorizontalHeaderLabels([
+            "Thư Mục / Tên Ảnh",
+            "Kích Thước",
+            "Tiêu Đề Gợi Ý (Thumbnail.txt)",
+            "Trạng Thái",
+        ])
+        self.thumb_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.thumb_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.thumb_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.thumb_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.thumb_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.thumb_table.itemDoubleClicked.connect(self.open_thumb_item_folder)
+        splitter.addWidget(self.thumb_table)
+
+        bottom_box = QWidget()
+        bottom_l = QHBoxLayout(bottom_box)
+        bottom_l.setContentsMargins(0, 0, 0, 0)
+        bottom_l.setSpacing(10)
+
+        # Prompt sửa ảnh
+        prompt_box = QGroupBox("Prompt Sửa Ảnh Thumbnail (Muse AI)")
+        p_l = QVBoxLayout(prompt_box)
+        self.thumb_prompt_edit = QTextEdit()
+        self.thumb_prompt_edit.setText(DEFAULT_THUMBNAIL_FIX_PROMPT)
+        self.thumb_prompt_edit.setStyleSheet("font-family: Consolas, monospace; font-size: 12px;")
+
+        p_btn_row = QHBoxLayout()
+        self.chk_thumb_use_txt = QCheckBox("Tự đọc tiêu đề số 1 từ file Thumbnail.txt cùng thư mục (nếu có)")
+        self.chk_thumb_use_txt.setChecked(True)
+        btn_reset_thumb_prompt = QPushButton("Khôi phục Prompt Mặc Định")
+        btn_reset_thumb_prompt.clicked.connect(lambda: self.thumb_prompt_edit.setText(DEFAULT_THUMBNAIL_FIX_PROMPT))
+        p_btn_row.addWidget(self.chk_thumb_use_txt)
+        p_btn_row.addStretch()
+        p_btn_row.addWidget(btn_reset_thumb_prompt)
+
+        p_l.addWidget(self.thumb_prompt_edit)
+        p_l.addLayout(p_btn_row)
+
+        # Log sửa ảnh
+        log_box = QGroupBox("Nhật Ký Sửa Ảnh")
+        l_l = QVBoxLayout(log_box)
+        self.thumb_log = QTextEdit()
+        self.thumb_log.setReadOnly(True)
+        self.thumb_log.setStyleSheet("font-family: Consolas, monospace; font-size: 12px; background-color: #090d16;")
+        l_l.addWidget(self.thumb_log)
+
+        bottom_l.addWidget(prompt_box, 3)
+        bottom_l.addWidget(log_box, 2)
+        splitter.addWidget(bottom_box)
+        splitter.setStretchFactor(0, 5)
+        splitter.setStretchFactor(1, 5)
+        layout.addWidget(splitter, 1)
+
+        # 3. Nút điều khiển
+        btn_row = QHBoxLayout()
+        self.lbl_thumb_count = QLabel("Chưa quét ảnh nào.")
+        self.lbl_thumb_count.setStyleSheet("color: #94a3b8; font-weight: bold;")
+
+        self.btn_thumb_stop = QPushButton("⛔ Dừng Lại")
+        self.btn_thumb_stop.setObjectName("stopBtn")
+        self.btn_thumb_stop.setEnabled(False)
+        self.btn_thumb_stop.clicked.connect(self.stop_thumb_fixing)
+
+        self.btn_thumb_start = QPushButton("🚀 BẮT ĐẦU SỬA THUMBNAIL HÀNG LOẠT")
+        self.btn_thumb_start.setObjectName("primaryBtn")
+        self.btn_thumb_start.clicked.connect(self.start_thumb_fixing)
+
+        btn_row.addWidget(self.lbl_thumb_count)
+        btn_row.addStretch()
+        btn_row.addWidget(self.btn_thumb_stop)
+        btn_row.addWidget(self.btn_thumb_start)
+        layout.addLayout(btn_row)
+
+    def browse_thumb_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Chọn Thư Mục Tổng Chứa Ảnh Thumbnail")
+        if d:
+            self.thumb_dir_input.setText(d)
+            self.scan_thumb_dir()
+
+    def _read_first_title_hint(self, folder: Path, img_stem: str) -> str:
+        """Đọc gợi ý tiêu đề số 1 từ Thumbnail.txt (hoặc <stem>.txt) trong cùng thư mục."""
+        candidates = [folder / "Thumbnail.txt", folder / f"{img_stem}.txt"]
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    lines = [ln.strip() for ln in cand.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+                    if lines:
+                        first = lines[0]
+                        if len(first) > 2 and first[0].isdigit() and first[1] in (".", ")"):
+                            first = first[2:].strip()
+                        return first
+                except Exception:
+                    pass
+        return ""
+
+    def scan_thumb_dir(self):
+        root_str = self.thumb_dir_input.text().strip()
+        if not root_str or not os.path.isdir(root_str):
+            QMessageBox.warning(self, "Thư mục không hợp lệ", "Vui lòng chọn thư mục tổng hợp lệ trước khi quét!")
+            return
+
+        root_p = Path(root_str)
+        img_exts = {".png", ".jpg", ".jpeg", ".webp"}
+        found = []
+        for p in sorted(root_p.rglob("*")):
+            if p.is_file() and p.suffix.lower() in img_exts:
+                stem_low = p.stem.lower()
+                if stem_low == "thumbnail" or stem_low.endswith("_thumbnail"):
+                    found.append(p)
+
+        self.thumb_table.setRowCount(0)
+        for p in found:
+            row = self.thumb_table.rowCount()
+            self.thumb_table.insertRow(row)
+            rel_display = f"{p.parent.name}/{p.name}"
+            size_kb = p.stat().st_size / 1024.0
+            hint = self._read_first_title_hint(p.parent, p.stem)
+
+            item_name = QTableWidgetItem(rel_display)
+            item_name.setData(Qt.ItemDataRole.UserRole, str(p))
+            item_name.setToolTip(str(p))
+
+            item_size = QTableWidgetItem(f"{size_kb:.1f} KB")
+            item_hint = QTableWidgetItem(hint or "(Không có)")
+            item_status = QTableWidgetItem("Sẵn sàng")
+
+            self.thumb_table.setItem(row, 0, item_name)
+            self.thumb_table.setItem(row, 1, item_size)
+            self.thumb_table.setItem(row, 2, item_hint)
+            self.thumb_table.setItem(row, 3, item_status)
+
+        self.lbl_thumb_count.setText(f"Tìm thấy {len(found)} ảnh Thumbnail.")
+        self.thumb_log.append(f"🔍 Đã quét {root_p}: tìm thấy {len(found)} ảnh Thumbnail.")
+
+    def open_thumb_item_folder(self, item):
+        row = item.row()
+        name_item = self.thumb_table.item(row, 0)
+        if name_item:
+            p = name_item.data(Qt.ItemDataRole.UserRole)
+            if p and os.path.exists(p):
+                os.startfile(os.path.dirname(p))
+
+    def start_thumb_fixing(self):
+        if self.thumb_table.rowCount() == 0:
+            QMessageBox.information(self, "Danh sách trống", "Vui lòng chọn thư mục tổng và quét ảnh Thumbnail trước!")
+            return
+
+        try:
+            chrome_port = int(self.port_input.text().strip() or "9222")
+        except ValueError:
+            chrome_port = 9222
+
+        if not is_port_open(chrome_port):
+            QMessageBox.warning(
+                self,
+                "Chrome Debug Chưa Mở",
+                f"Cổng Chrome Debug ({chrome_port}) chưa mở.\nHãy mở Chrome Debug và đăng nhập sẵn https://muse.ai/ trước nhé!",
+            )
+            return
+
+        items = []
+        for r in range(self.thumb_table.rowCount()):
+            status_txt = self.thumb_table.item(r, 3).text()
+            if "Đã thay thế" in status_txt:
+                continue
+            img_path = self.thumb_table.item(r, 0).data(Qt.ItemDataRole.UserRole)
+            hint = self.thumb_table.item(r, 2).text()
+            if hint == "(Không có)":
+                hint = ""
+            items.append({"row": r, "image_path": img_path, "title_hint": hint})
+
+        if not items:
+            QMessageBox.information(self, "Hoàn tất", "Tất cả ảnh Thumbnail trong danh sách đã được sửa xong!")
+            return
+
+        self.btn_thumb_start.setEnabled(False)
+        self.btn_thumb_stop.setEnabled(True)
+        self.btn_thumb_browse.setEnabled(False)
+        self.btn_thumb_scan.setEnabled(False)
+
+        self.thumb_worker = ThumbnailFixWorker(
+            items=items,
+            chrome_port=chrome_port,
+            custom_prompt=self.thumb_prompt_edit.toPlainText().strip(),
+            use_title_txt=self.chk_thumb_use_txt.isChecked(),
+        )
+        self.thumb_worker.log_signal.connect(lambda m: self.thumb_log.append(m))
+        self.thumb_worker.item_updated.connect(self.on_thumb_item_updated)
+        self.thumb_worker.finished_signal.connect(self.on_thumb_finished)
+        self.thumb_worker.start()
+
+    def stop_thumb_fixing(self):
+        if self.thumb_worker and self.thumb_worker.isRunning():
+            self.thumb_worker.stop()
+            self.btn_thumb_stop.setEnabled(False)
+            self.thumb_log.append("⏳ Đang dừng sửa thumbnail...")
+
+    @pyqtSlot(int, str)
+    def on_thumb_item_updated(self, row: int, status: str):
+        if row < self.thumb_table.rowCount():
+            st_item = self.thumb_table.item(row, 3)
+            if st_item:
+                st_item.setText(status)
+                if "Đã thay thế" in status:
+                    st_item.setForeground(QColor("#4ade80"))
+                elif "Lỗi" in status:
+                    st_item.setForeground(QColor("#f87171"))
+                elif "Đang sửa" in status:
+                    st_item.setForeground(QColor("#38bdf8"))
+
+    @pyqtSlot()
+    def on_thumb_finished(self):
+        self.btn_thumb_start.setEnabled(True)
+        self.btn_thumb_stop.setEnabled(False)
+        self.btn_thumb_browse.setEnabled(True)
+        self.btn_thumb_scan.setEnabled(True)
+        self.thumb_log.append("🎉 Đã hoàn tất phiên sửa ảnh Thumbnail!")
+
     def _selected_mode(self) -> str:
         if self.radio_muse.isChecked():
             return "muse"
@@ -1132,9 +1477,72 @@ class MainWindow(QMainWindow):
         self.config["keep_temp_audio"] = self.chk_keep_audio.isChecked()
 
         self.config["output_dir"] = self.output_dir_input.text().strip() if self.chk_custom_out.isChecked() else ""
+        self.config["prompt_preset"] = self.prompt_preset_combo.currentText()
         self.config["custom_prompt"] = self.prompt_edit.toPlainText().strip()
         save_config(self.config)
         QMessageBox.information(self, "Thành Công", "Đã lưu cài đặt!")
+
+    def _populate_preset_combo(self):
+        self.prompt_preset_combo.blockSignals(True)
+        self.prompt_preset_combo.clear()
+        for name in PROMPT_PRESETS.keys():
+            self.prompt_preset_combo.addItem(name)
+        for name in (self.config.get("custom_presets") or {}).keys():
+            if name not in PROMPT_PRESETS:
+                self.prompt_preset_combo.addItem(name)
+        saved_preset = self.config.get("prompt_preset", "🤖 Tự động nhận diện (Đa chủ đề)")
+        idx = self.prompt_preset_combo.findText(saved_preset)
+        if idx >= 0:
+            self.prompt_preset_combo.setCurrentIndex(idx)
+        self.prompt_preset_combo.blockSignals(False)
+
+    def _update_delete_preset_btn(self):
+        name = self.prompt_preset_combo.currentText()
+        self.btn_delete_preset.setEnabled(name not in PROMPT_PRESETS and bool(name))
+
+    def on_preset_changed(self, name: str):
+        self._update_delete_preset_btn()
+        if name in PROMPT_PRESETS:
+            self.prompt_edit.setText(PROMPT_PRESETS[name])
+        else:
+            custom_map = self.config.get("custom_presets") or {}
+            if name in custom_map:
+                self.prompt_edit.setText(custom_map[name])
+        self.config["prompt_preset"] = name
+
+    def reset_current_preset_prompt(self):
+        name = self.prompt_preset_combo.currentText()
+        if name in PROMPT_PRESETS:
+            self.prompt_edit.setText(PROMPT_PRESETS[name])
+        else:
+            self.prompt_edit.setText(DEFAULT_PROMPT)
+
+    def save_new_preset(self):
+        name, ok = QInputDialog.getText(self, "Lưu Preset Prompt Mới", "Nhập tên chủ đề Preset (vd: Thú cưng, Nấu ăn):")
+        name = (name or "").strip()
+        if not ok or not name:
+            return
+        if name in PROMPT_PRESETS:
+            QMessageBox.warning(self, "Trùng tên mặc định", "Tên này trùng với Preset hệ thống, vui lòng chọn tên khác!")
+            return
+        custom_map = self.config.setdefault("custom_presets", {})
+        custom_map[name] = self.prompt_edit.toPlainText().strip()
+        self.config["prompt_preset"] = name
+        self.config["custom_prompt"] = custom_map[name]
+        save_config(self.config)
+        self._populate_preset_combo()
+        self._update_delete_preset_btn()
+        QMessageBox.information(self, "Đã Lưu", f"Đã lưu Preset '{name}' thành công!")
+
+    def delete_selected_preset(self):
+        name = self.prompt_preset_combo.currentText()
+        custom_map = self.config.get("custom_presets") or {}
+        if name in custom_map:
+            del custom_map[name]
+            self.config["prompt_preset"] = "🤖 Tự động nhận diện (Đa chủ đề)"
+            save_config(self.config)
+            self._populate_preset_combo()
+            self.on_preset_changed(self.prompt_preset_combo.currentText())
 
     def add_video_files(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -1263,6 +1671,7 @@ class MainWindow(QMainWindow):
         self.config["media_mode"] = "video" if self.radio_media_video.isChecked() else "audio"
         self.config["keep_temp_audio"] = self.chk_keep_audio.isChecked()
         self.config["output_dir"] = self.output_dir_input.text().strip() if self.chk_custom_out.isChecked() else ""
+        self.config["prompt_preset"] = self.prompt_preset_combo.currentText()
         self.config["custom_prompt"] = self.prompt_edit.toPlainText().strip()
         save_config(self.config)
 

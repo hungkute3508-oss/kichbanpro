@@ -1,5 +1,6 @@
 import base64
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -16,12 +17,22 @@ from core import DEFAULT_PROMPT, GeminiQuotaLimitError, parse_gemini_response
 MUSE_URL = "https://muse.ai/"
 
 MUSE_THUMBNAIL_IMAGE_PROMPT = (
-    "\n\n7. TẠO ẢNH THUMBNAIL CHUẨN SẢN PHẨM THẬT (CHỈ KHI [CATEGORY] LÀ REVIEW):\n"
+    "\n\n7. TẠO ẢNH THUMBNAIL CHUẨN SẢN PHẨM THẬT, SẠCH CHỮ NGOẠI NGỮ & ĐÚNG VÙNG AN TOÀN (CHỈ KHI [CATEGORY] LÀ REVIEW):\n"
     "- Nếu video hợp lệ (REVIEW), hãy tạo 1 ảnh Thumbnail dọc (tỷ lệ 9:16) thật SẮC NÉT (HD).\n"
-    "- ⚠️ BẮT BUỘC ĐÚNG SẢN PHẨM THẬT: Phải giữ nguyên 100% hình dáng, màu sắc, thiết kế và chi tiết của sản phẩm thực tế có trong ảnh khung hình HD đính kèm (và trong video). TUYỆT ĐỐI KHÔNG tự bịa hay thay thế bằng sản phẩm khác!\n"
-    "- Dùng chính sản phẩm/bối cảnh thật từ ảnh đính kèm để làm nét, tăng ánh sáng đẹp mắt, xóa mờ nhòe chuyển động.\n"
-    "- CHÈN CHỮ LÊN ẢNH: Đặt gọn ở 1/3 phía trên ảnh, font chữ to đậm viền đen/nền nổi bật, ĐÚNG CHÍNH TẢ TIẾNG VIỆT CÓ DẤU 100% theo đúng gợi ý số 1 trong mục [THUMBNAIL] bạn vừa viết.\n"
+    "- ⚠️ BẮT BUỘC ĐÚNG SẢN PHẨM THẬT: Giữ nguyên 100% hình dáng, màu sắc, thiết kế sản phẩm thực tế có trong ảnh khung hình HD đính kèm (và trong video). TUYỆT ĐỐI KHÔNG tự bịa hay thay thế bằng sản phẩm khác.\n"
+    "- ⚠️ XÓA SẠCH 100% SUB / CHỮ NƯỚC NGOÀI: Nếu ảnh mẫu đính kèm có sẵn phụ đề tiếng Trung (hoặc chữ tiếng Anh, Hàn, Nhật...) ở phía dưới, góc hay giữa ảnh, BẮT BUỘC PHẢI TẨY XÓA SẠCH HOÀN TOÀN các dòng chữ đó (tái tạo lại nền tự nhiên chỗ chữ bị xóa). Ảnh Thumbnail thành phẩm PHẢI SẠCH SẼ 100%, KHÔNG ĐƯỢC SÓT BẤT KỲ CHỮ NƯỚC NGOẠI NÀO!\n"
+    "- ⚠️ VỊ TRÍ & VÙNG AN TOÀN ĐẶT TIÊU ĐỀ TIẾNG VIỆT (TRÁNH ICON TIKTOK / SHOPEE VIDEO / REELS / SHORTS):\n"
+    "  + ĐẶT TIÊU ĐỀ Ở GIỮA KHUNG HÌNH (căn giữa theo chiều ngang, nằm gọn trong vùng giữa ảnh khoảng Y: 35% - 58% tính từ mép trên xuống).\n"
+    "  + TUÂN THỦ VÙNG AN TOÀN TUYỆT ĐỐI: Cách mép trên ít nhất 20%, cách mép dưới ít nhất 30% (tránh mô tả & giỏ hàng), cách mép phải ít nhất 18% (tránh cột icon Tim/Comment/Share) và cách mép trái ít nhất 12%.\n"
+    "  + Ngắt thành 2-3 dòng cân đối, font chữ to đậm rõ nét, viền đen dày hoặc đổ bóng/nền nổi bật để đọc rõ trên mọi nền ảnh; ĐÚNG CHÍNH TẢ TIẾNG VIỆT CÓ DẤU 100% theo gợi ý số 1 trong mục [THUMBNAIL] bạn vừa viết.\n"
     "- Nếu video bị từ chối (REJECT_*), KHÔNG cần tạo ảnh."
+)
+
+DEFAULT_THUMBNAIL_FIX_PROMPT = (
+    "Hãy chỉnh sửa lại ảnh Thumbnail đính kèm cho thật sắc nét (HD), sạch sẽ và đúng chuẩn:\n"
+    "1. XÓA SẠCH 100% phụ đề tiếng Trung hoặc chữ nước ngoài thừa ở phía dưới, góc hoặc giữa ảnh (tái tạo lại nền tự nhiên chỗ chữ bị xóa, không để sót chữ ngoại ngữ nào).\n"
+    "2. Giữ nguyên 100% hình dáng, màu sắc sản phẩm thật trong ảnh (tuyệt đối không tự bịa hay đổi sang sản phẩm khác).\n"
+    "3. Đặt tiêu đề tiếng Việt thật nổi bật, rõ nét vào GIỮA khung hình trong vùng an toàn cho mọi nền tảng (Y: 35% - 58% từ trên xuống; cách mép trên >= 20%, mép dưới >= 30%, mép phải >= 18%, mép trái >= 12% để tránh bị icon TikTok/Shopee/Reels che mất), ngắt 2-3 dòng cân đối, font chữ to đậm viền đen dễ đọc, đúng chính tả tiếng Việt có dấu 100%."
 )
 
 
@@ -438,7 +449,7 @@ def send_prompt_and_wait_muse_response(
 
         # Nếu phần text đã hoàn tất, kiểm tra ảnh thumbnail (nếu video không bị REJECT)
         if text_ready_at is not None and final_text:
-            is_rejected_reply = "REJECT_" in final_text.upper()
+            is_rejected_reply = bool(re.search(r"\[CATEGORY\]\s*REJECT_", final_text, re.IGNORECASE))
             if not wait_for_image or is_rejected_reply:
                 if log_cb:
                     log_cb("✔ Muse AI đã trả về đầy đủ kết quả!")
@@ -546,6 +557,178 @@ def transcribe_via_muse(
                 if attempt < max_retries:
                     if log_cb:
                         log_cb(f"⚠️ Muse AI gặp sự cố: {e}. Đang thử lại (Lần {attempt + 1}/{max_retries})...")
+                    time.sleep(2)
+                else:
+                    raise last_error
+
+
+def _send_image_edit_and_wait(
+    page: Page,
+    prompt: str,
+    timeout_sec: int = 180,
+    log_cb: Optional[Callable[[str], None]] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
+) -> Tuple[bytes, str]:
+    """Gửi yêu cầu sửa ảnh lên Muse AI và đợi lấy ảnh kết quả mới."""
+    textarea = _find_muse_textarea(page, timeout_ms=10000)
+    if textarea is None:
+        raise RuntimeError("Không tìm thấy ô nhập tin nhắn trên Muse AI.")
+
+    page.evaluate("""() => {
+        document.querySelectorAll('[class*="group/msg"]').forEach(el => {
+            el.setAttribute('data-muse-seen', '1');
+        });
+        document.querySelectorAll('img').forEach(img => {
+            img.setAttribute('data-muse-img-seen', '1');
+        });
+    }""")
+
+    textarea.click()
+    page.wait_for_timeout(200)
+    textarea.fill(prompt)
+    page.wait_for_timeout(300)
+    if not (textarea.input_value() or "").strip():
+        textarea.click()
+        page.keyboard.insert_text(prompt)
+        page.wait_for_timeout(300)
+
+    send_btn = page.locator('button[aria-label*="Send"], button[aria-label*="Gửi"], button[type="submit"]')
+    sent = False
+    if send_btn.count() > 0:
+        for i in range(send_btn.count()):
+            btn = send_btn.nth(i)
+            try:
+                if btn.is_visible() and btn.is_enabled():
+                    btn.click()
+                    sent = True
+                    break
+            except Exception:
+                pass
+    if not sent:
+        textarea.press("Enter")
+
+    # Xác nhận đã gửi tin nhắn user
+    sent_confirmed = False
+    for _ in range(12):
+        if is_cancelled and is_cancelled():
+            raise InterruptedError("Tiến trình đã bị dừng bởi người dùng.")
+        sent_confirmed = page.evaluate("""() => {
+            return Array.from(document.querySelectorAll('[class*="group/msg"][class*="items-end"]'))
+                .some(el => el.getAttribute('data-muse-seen') !== '1');
+        }""")
+        if sent_confirmed:
+            break
+        time.sleep(0.5)
+
+    if not sent_confirmed:
+        raise RuntimeError("Muse AI chưa nhận lệnh gửi sửa ảnh, sẽ thử lại.")
+
+    if log_cb:
+        log_cb("Đã gửi ảnh Thumbnail lên Muse AI, đang chờ AI chỉnh sửa...")
+
+    start_wait = time.time()
+    last_heartbeat = 0.0
+    while time.time() - start_wait < timeout_sec:
+        if is_cancelled and is_cancelled():
+            raise InterruptedError("Tiến trình đã bị dừng bởi người dùng.")
+
+        img_res = _extract_muse_generated_image(page)
+        if img_res is not None:
+            return img_res
+
+        elapsed = time.time() - start_wait
+        if elapsed - last_heartbeat >= 20:
+            last_heartbeat = elapsed
+            if log_cb:
+                log_cb(f"⏳ Đang chờ Muse AI xuất ảnh Thumbnail mới... ({int(elapsed)}s)")
+
+        time.sleep(0.7)
+
+    raise TimeoutError(f"Muse AI không trả về ảnh Thumbnail mới trong {timeout_sec}s.")
+
+
+def fix_thumbnail_via_muse(
+    image_path: str,
+    port: int = 9222,
+    custom_prompt: Optional[str] = None,
+    title_hint: str = "",
+    log_cb: Optional[Callable[[str], None]] = None,
+    max_retries: int = 2,
+    force_fresh_tab: bool = False,
+    is_cancelled: Optional[Callable[[], bool]] = None,
+) -> str:
+    """
+    Tải 1 ảnh Thumbnail lên Muse AI để sửa (xóa sub ngoại ngữ, giữ sản phẩm thật, đặt tiêu đề vào vùng an toàn)
+    và ghi đè thay thế ảnh cũ. Trả về đường dẫn ảnh đã thay thế.
+    """
+    img_p = Path(image_path).resolve()
+    if not img_p.exists():
+        raise FileNotFoundError(f"Không tìm thấy ảnh thumbnail: {image_path}")
+
+    if not is_port_open(port):
+        if log_cb:
+            log_cb(f"Cổng {port} chưa mở, đang thử khởi động Chrome...")
+        launched = launch_chrome_with_debug(port=port, log_cb=log_cb)
+        if not launched:
+            raise ConnectionError(f"Không thể kết nối Chrome Debug tại cổng {port}.")
+
+    prompt = (custom_prompt or DEFAULT_THUMBNAIL_FIX_PROMPT).strip()
+    if title_hint:
+        prompt += f'\n\nTiêu đề tiếng Việt cần đặt lên ảnh: "{title_hint.strip()}"'
+
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+
+        last_error = None
+        for attempt in range(1, max_retries + 1):
+            if is_cancelled and is_cancelled():
+                raise InterruptedError("Tiến trình đã bị dừng bởi người dùng.")
+            try:
+                need_fresh = force_fresh_tab or (attempt > 1)
+                page = find_or_create_muse_page(context, log_cb=log_cb, force_new=need_fresh)
+                prepare_fresh_muse_chat(
+                    page,
+                    log_cb=log_cb,
+                    force_reload=(attempt > 1),
+                    is_cancelled=is_cancelled,
+                )
+                upload_media_to_muse(page, str(img_p), log_cb=log_cb, is_cancelled=is_cancelled)
+                img_bytes, new_ext = _send_image_edit_and_wait(
+                    page=page,
+                    prompt=prompt,
+                    timeout_sec=180,
+                    log_cb=log_cb,
+                    is_cancelled=is_cancelled,
+                )
+
+                # Ghi thay thế trực tiếp vào đường dẫn gốc (dùng PIL chuyển đúng định dạng gốc nếu khác đuôi)
+                orig_ext = img_p.suffix.lower()
+                if orig_ext == new_ext.lower():
+                    img_p.write_bytes(img_bytes)
+                    return str(img_p)
+
+                try:
+                    import io
+                    from PIL import Image
+                    with Image.open(io.BytesIO(img_bytes)) as im:
+                        if orig_ext in (".jpg", ".jpeg"):
+                            im = im.convert("RGB")
+                        im.save(str(img_p))
+                    return str(img_p)
+                except Exception:
+                    new_path = img_p.with_suffix(new_ext)
+                    new_path.write_bytes(img_bytes)
+                    if new_path != img_p and img_p.exists():
+                        img_p.unlink()
+                    return str(new_path)
+            except (InterruptedError, GeminiQuotaLimitError):
+                raise
+            except Exception as e:
+                last_error = e
+                if attempt < max_retries:
+                    if log_cb:
+                        log_cb(f"⚠️ Sửa ảnh gặp sự cố: {e}. Đang thử lại (Lần {attempt + 1}/{max_retries})...")
                     time.sleep(2)
                 else:
                     raise last_error

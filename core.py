@@ -55,17 +55,16 @@ Quan sát kỹ hình ảnh, thao tác và âm thanh video (review, giới thiệ
   3) Trải nghiệm & nhận xét thật: Lồng cảm xúc, đánh giá khách quan (độ chắc chắn, độ bền, độ tiện lợi, cảm giác khi dùng) để tạo niềm tin.
   4) Kết bài & Kêu gọi (4-6s cuối): Không kết cụt lủn! Phải chốt rõ AI NÊN DÙNG / ĐÁNG TIỀN Ở ĐIỂM NÀO và kêu gọi đúng đối tượng ("anh em chốt ngay...", "chị em/các bà bấm giỏ hàng...", "các mom lưu lại ngay...") thật nhiệt tình, có cảm xúc.
 - ❌ CẤM VĂN PHONG ROBOT: Cấm tả tranh cụt lủn từng cảnh; cấm lặp từ đệm ("này", "nè", "luôn", "nhé"); cấm chia đều máy móc 3s/dòng (hãy ngắt mốc thời gian linh hoạt 2-6s/dòng theo nhịp câu nói tự nhiên).
-- ⏱ TÍNH TOÁN CHUẨN GIỌNG ĐỌC VBEE NGỌC HUYỀN TỐC ĐỘ 1.1x (~4.2 - 4.5 TỪ/GIÂY) ĐỂ ĐỌC LIÊN TỤC TỪ ĐẦU ĐẾN HẾT VIDEO:
-  + Giọng Vbee Ngọc Huyền 1.1x đọc rất nhanh (~4.2 - 4.5 từ/giây). Nếu viết ít chữ như tốc độ thường sẽ bị hụt lời và tạo khoảng lặng dài!
-  + Khoảng nghỉ giữa 2 dòng SRT liên tiếp chỉ từ 0.05s - 0.15s (nối sát liên tục, tuyệt đối không để khoảng trống im lặng giữa các câu).
-  + BẮT BUỘC viết đủ lượng từ khớp tốc độ 1.1x cho từng dòng (2s: 8-9 từ | 3s: 12-14 từ | 4s: 16-18 từ | 5s: 20-22 từ).
-  + Tổng số từ toàn kịch bản phải đạt xấp xỉ (tổng số giây video × 4.3), vừa đọc liên tục xuyên suốt từ 00:00:00 đến giây cuối cùng vừa giữ nội dung sâu sắc, đủ 4 trụ cột và đúng tệp khách hàng; dùng dấu phẩy/chấm hợp lý để giọng Vbee tự ngắt nhịp thở tự nhiên.
+- ⏱ NHỊP NÓI & THỜI LƯỢNG (MẶC ĐỊNH GIỌNG ĐỌC 1.0x ~3.4 - 3.8 TỪ/GIÂY):
+  + Trừ thể loại Review bán hàng cần nói liên tục tốc độ 1.1x, các chủ đề hướng dẫn/mẹo vặt/cây cảnh/sửa chữa dùng giọng đọc 1.0x (~3.4 - 3.8 từ/giây) và KHÔNG cần ép đọc liên tục từ đầu đến cuối.
+  + Hãy ngắt nghỉ tự nhiên theo từng bước làm hoặc khoảng lặng để người xem kịp quan sát thao tác trên màn hình; dùng dấu phẩy/chấm hợp lý.
 - Từ cấm ➔ thay thế: "Cả nhà ơi/Tỷ muội" ➔ "Anh em/Chị em/Các bác"; "Quá thơm" ➔ "Quá hời/Đáng đồng tiền bát gạo"; "Nhắm mắt mà mua" ➔ "Chốt vội/Rất đáng xuống tiền"; "Trần nhà" ➔ "Đỉnh của chóp"; "Hắc khoa kỹ" ➔ "Công nghệ cực đỉnh"; "Dẫm lôi/Lật xe" ➔ "Tiền mất tật mang"; "Thần khí" ➔ "Chân ái/Bảo bối"; "Tính giá tỉ" ➔ "Ngon bổ rẻ"; bản địa hóa giá ("vài chục cành", "hơn trăm cá").
 - Chuẩn `HH:MM:SS,mmm --> HH:MM:SS,mmm`, đánh số 1, 2, 3..., không dính nhãn MP3/audio.
 
 4. [COMMENT] (BÌNH LUẬN GHIM):
-- Viết 2-4 câu ngắn gọn, tự nhiên như người thật chia sẻ (có thể kèm 1-2 emoji).
-- BẮT BUỘC nhắc trực tiếp chi tiết/tình huống/mẹo hay/pha test có trong [SRT] vừa viết, rồi dẫn khéo sang mua [PRODUCT] qua link bên dưới/giỏ hàng. Cấm viết câu chung chung; KHÔNG tự chèn dòng "Link sản phẩm:" hay link giả.
+- Viết 2-4 câu ngắn gọn, tự nhiên như người thật chia sẻ (có thể kèm 1-2 emoji), xưng hô đồng nhất với [SRT].
+- BẮT BUỘC nhắc trực tiếp chi tiết/tình huống/mẹo hay/pha test có trong [SRT] vừa viết.
+- Nếu video có sản phẩm/dụng cụ cụ thể: dẫn khéo sang mua [PRODUCT] qua link bên dưới/giỏ hàng. Nếu video thuần chia sẻ kinh nghiệm/mẹo (không bán hàng): ghi thêm 1 lưu ý nhỏ hữu ích hoặc câu hỏi mở để người xem tương tác, lưu video. Cấm viết câu chung chung; KHÔNG tự chèn dòng "Link sản phẩm:" hay link giả.
 
 5. [THUMBNAIL] (GỢI Ý TIÊU ĐỀ ẢNH BÌA):
 - 3-4 gợi ý (mỗi dòng đánh số 1., 2., 3....), TINH GỌN 6-10 từ (tối đa 12 từ) để đọc kịp trong 3-5s đầu.
@@ -75,9 +74,13 @@ Quan sát kỹ hình ảnh, thao tác và âm thanh video (review, giới thiệ
 6. [SAN_PHAM] (TỪ KHÓA TÌM TRÊN SHOPEE / TIKTOK SHOP):
 - Liệt kê 1 hoặc nhiều sản phẩm/dụng cụ/nguyên liệu xuất hiện trong clip (đánh số 1., 2., 3....) dưới dạng từ khóa ngắn gọn dễ tìm mua trên sàn TMĐT.
 
-7. [SUB_INFOR] (NHẬN BIẾT PHỤ ĐỀ CỨNG / SUB CỨNG TRONG VIDEO):
-- Quan sát kỹ xem video có phụ đề cứng (burned-in subtitle / chữ chạy lời thoại) hay không.
-- Nếu CÓ sub cứng, ước lượng chính xác vị trí và kích thước theo % khung hình (X từ trái sang phải 0%-100%, Y từ trên xuống dưới 0%-100%) để tiện che/làm mờ/đè sub mới khi dựng video sau này.
+7. [SUB_INFOR] (TỌA ĐỘ SUB CỨNG TIẾNG NƯỚC NGOÀI TRONG VIDEO):
+- Quan sát kỹ toàn bộ video xem có phụ đề cứng tiếng nước ngoài (burned-in subtitle) hay không.
+- Nếu CÓ sub cứng, đo thật SÁT MÉP TRÊN VÀ MÉP DƯỚI CỦA NÉT CHỮ theo % khung hình (1 dòng chữ thường chỉ cao khoảng 4%–6%, ví dụ Y: 63%-68% thay vì lấy rộng 60%-72%; X: từ trái 0% đến phải 100%, Y: từ trên 0% đến dưới 100%).
+- BẮT BUỘC trả về ĐÚNG 3 DÒNG sau trong [SUB_INFOR] (không thêm bớt dòng khác):
+  Có sub cứng: <Có | Không>
+  Tọa độ (% khung hình): <X: ...%-...%, Y: ...%-...% (VD: X: 0%-100%, Y: 63%-68%) | Không có>
+  Chính xác: <Có | Không>
 
 QUY CÁCH PHẢN HỒI DUY NHẤT (TIẾNG VIỆT CÓ DẤU 100%):
 
@@ -119,11 +122,47 @@ Lời bình khớp thao tác mở đầu.
 
 [SUB_INFOR]
 Có sub cứng: <Có | Không>
-Vị trí: <VD: Đáy màn hình căn giữa, cách đáy ~10% | Không có>
-Tọa độ (% khung hình): <VD: X: 10%-90%, Y: 78%-90% | Không có>
-Kích thước ước lượng: <VD: Rộng ~80% x Cao ~12% (chữ nhỏ/vừa, 1-2 dòng) | Không có>
-Ghi chú: <VD: Chữ trắng viền đen, chạy xuyên suốt video | Không có>
+Tọa độ (% khung hình): <X: 0%-100%, Y: 66%-71% | Không có>
+Chính xác: <Có | Không>
 [/SUB_INFOR]"""
+
+
+def _build_topic_preset(topic_role: str, topic_rules: str) -> str:
+    """Tạo prompt chuyên biệt theo chủ đề dựa trên khung chuẩn của DEFAULT_PROMPT."""
+    return (
+        f"🎯 CHẾ ĐỘ CHỦ ĐỀ CHUYÊN BIỆT: {topic_role}\n"
+        f"{topic_rules}\n\n"
+        + DEFAULT_PROMPT
+    )
+
+
+PROMPT_PRESETS = {
+    "🤖 Tự động nhận diện (Đa chủ đề)": DEFAULT_PROMPT,
+    "🛍 Review & Bán Hàng (TikTok / Shopee)": _build_topic_preset(
+        "REVIEW & BÁN HÀNG CHUYỂN ĐỔI CAO",
+        "- Tập trung tối đa vào nỗi đau người mua, tính năng ăn tiền, trải nghiệm thực tế và lý do đáng xuống tiền.\n"
+        "- Cuối [SRT] và trong [COMMENT] luôn điều hướng mạnh mẽ sang giỏ hàng / link sản phẩm để chốt đơn.\n"
+        "- ⏱ TỐC ĐỘ ĐỌC RIÊNG CHO REVIEW (VBEE 1.1x ~4.2 - 4.5 TỪ/GIÂY): Phải viết đủ dày (2s: 8-9 từ | 3s: 12-14 từ | 4s: 16-18 từ | 5s: 20-22 từ), khoảng nghỉ giữa các dòng chỉ 0.05-0.15s để đọc liên tục liền mạch từ 00:00:00 đến hết video.",
+    ),
+    "🌱 Chăm Sóc Cây Cảnh, Hoa Cỏ & Làm Vườn": _build_topic_preset(
+        "CHĂM SÓC CÂY CẢNH, HOA CỎ & LÀM VƯỜN",
+        "- Nhập vai người có kinh nghiệm trồng và chăm sóc cây cảnh/hoa lan; xưng 'mình/em' - gọi 'các bác / anh chị em chơi cây'.\n"
+        "- Tập trung phân tích kỹ thuật cắt tỉa, giá thể, tưới nước, kích rễ/kích hoa, phòng nấm bệnh và lưu ý thực tế.\n"
+        "- Lời kết [SRT] kêu gọi lưu video để áp dụng và theo dõi kênh; KHÔNG ép bán hàng nếu video chỉ chia sẻ kinh nghiệm trồng cây.",
+    ),
+    "🔧 Sửa Chữa Ô Tô, Xe Máy, Máy Tính & Gia Dụng": _build_topic_preset(
+        "KỸ THUẬT SỬA CHỮA XE CỘ, MÁY TÍNH & ĐỒ GIA DỤNG",
+        "- Nhập vai thợ kỹ thuật / người rành máy móc chia sẻ mẹo xử lý thực tế; xưng 'mình/em' - gọi 'anh em / các bác'.\n"
+        "- Tập trung nêu rõ nguyên nhân hư hỏng, từng bước tháo lắp/khắc phục chuẩn kỹ thuật, mẹo tiết kiệm chi phí và lưu ý an toàn.\n"
+        "- Lời kết [SRT] kêu gọi anh em lưu lại phòng khi cần dùng; chỉ gợi ý dụng cụ/phụ tùng ở [SAN_PHAM] và [COMMENT] nếu clip có sử dụng.",
+    ),
+    "💡 Mẹo Vặt & Hướng Dẫn Đời Sống": _build_topic_preset(
+        "MẸO VẶT & HƯỚNG DẪN ĐỜI SỐNG",
+        "- Nhập vai người chia sẻ mẹo hay đời thường gần gũi; xưng hô đúng tệp đối tượng (chị em / các bà / anh em / các bạn).\n"
+        "- Nhấn mạnh sự tiện lợi, nhanh gọn, dễ làm ngay tại nhà, tiết kiệm thời gian và công sức.\n"
+        "- Lời kết [SRT] kêu gọi lưu video lại áp dụng ngay và theo dõi kênh xem thêm mẹo hay.",
+    ),
+}
 
 
 
@@ -861,8 +900,11 @@ def parse_gemini_response(text: str, media_name: str = "") -> Tuple[str, str, st
                 # Không tìm thấy bất kỳ timestamp nào
                 srt_content = text.strip()
 
-    # Nếu Gemini từ chối vì vi phạm tiêu chí (Watermark, Tiêu đề/chú thích ngoại ngữ, Không phải nội dung hợp lệ)
-    is_rejected = category.startswith("REJECT_") or any(k in text.upper() for k in ["REJECT_WATERMARK", "REJECT_FOREIGN_TEXT", "REJECT_NOT_REVIEW"])
+    # Nếu Gemini từ chối vì vi phạm tiêu chí (chỉ từ chối khi [CATEGORY] là REJECT_*, hoặc chưa có CATEGORY và không có SRT hợp lệ)
+    has_srt_ts = has_valid_srt_timestamps(srt_content)
+    is_rejected = category.startswith("REJECT_") or (
+        not category and not has_srt_ts and any(k in text.upper() for k in ["REJECT_WATERMARK", "REJECT_FOREIGN_TEXT", "REJECT_NOT_REVIEW"])
+    )
     if is_rejected:
         if not category.startswith("REJECT_"):
             if "REJECT_WATERMARK" in text.upper():
@@ -978,10 +1020,8 @@ def parse_gemini_response(text: str, media_name: str = "") -> Tuple[str, str, st
     if not sub_infor_text or is_refusal_text(sub_infor_text):
         sub_infor_text = (
             "Có sub cứng: Chưa xác định\n"
-            "Vị trí: Không có thông tin\n"
             "Tọa độ (% khung hình): Không có\n"
-            "Kích thước ước lượng: Không có\n"
-            "Ghi chú: AI chưa trả về thẻ [SUB_INFOR]"
+            "Chính xác: Không"
         )
 
     return title, srt_content, product_name, category, niche, comment_text, thumbnail_text, products_search_text, sub_infor_text
@@ -1124,18 +1164,24 @@ def process_single_video(
 
     base_prompt = custom_prompt or DEFAULT_PROMPT
     if dur_sec > 0:
-        min_words = max(15, int(dur_sec * 4.1))
-        max_words = max(20, int(dur_sec * 4.5))
+        is_review_fast_pace = ("REVIEW & BÁN HÀNG CHUYỂN ĐỔI CAO" in base_prompt)
         filter_note = (
             " (Đang BẬT lọc REJECT_FOREIGN_TEXT với tiêu đề to/chú thích ngoại ngữ; phụ đề nhỏ ở đáy màn hình vẫn hợp lệ)."
             if filter_large_text
             else " (Đang TẮT lọc chữ ngoại ngữ)."
         )
-        duration_header = (
-            f"⏱ THỜI LƯỢNG VIDEO: {dur_str} ({int(dur_sec)} giây) | GIỌNG ĐỌC: Vbee Ngọc Huyền 1.1x (~4.3 từ/giây). "
-            f"Hãy tính toán viết [SRT] đạt tổng khoảng {min_words}–{max_words} từ, nối sát nhau (nghỉ giữa các dòng chỉ 0.05–0.15s) để đọc liên tục xuyên suốt từ 00:00:00 đến ~{dur_str}, "
-            f"đồng thời vẫn đảm bảo nội dung sâu sắc, đúng tệp khách hàng và đủ các tiêu chuẩn đã nêu.{filter_note}\n\n"
-        )
+        if is_review_fast_pace:
+            min_words = max(15, int(dur_sec * 4.1))
+            max_words = max(20, int(dur_sec * 4.5))
+            duration_header = (
+                f"⏱ THỜI LƯỢNG VIDEO: {dur_str} ({int(dur_sec)} giây) | GIỌNG ĐỌC: Vbee Ngọc Huyền 1.1x (~4.3 từ/giây). "
+                f"Hãy tính toán viết [SRT] đạt tổng khoảng {min_words}–{max_words} từ, nối sát nhau (nghỉ giữa các dòng chỉ 0.05–0.15s) để đọc liên tục xuyên suốt từ 00:00:00 đến ~{dur_str}.{filter_note}\n\n"
+            )
+        else:
+            duration_header = (
+                f"⏱ THỜI LƯỢNG VIDEO: {dur_str} ({int(dur_sec)} giây) | GIỌNG ĐỌC: Vbee Ngọc Huyền 1.0x (~3.5 từ/giây). "
+                f"KHÔNG cần ép đọc liên tục từ đầu đến cuối; hãy ngắt nghỉ tự nhiên theo từng bước hướng dẫn/thao tác để người xem kịp quan sát hình ảnh.{filter_note}\n\n"
+            )
         prompt_to_send = duration_header + base_prompt
         if log_cb:
             log_cb(f"Thời lượng video: {dur_str} ({int(dur_sec)} giây). Đã truyền mốc thời lượng & bộ lọc kiểm tra vào Prompt.")

@@ -28,6 +28,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_clean_other": False,
     "filter_large_text": True,
     "output_dir": "",
+    "prompt_preset": "🤖 Tự động nhận diện (Đa chủ đề)",
+    "custom_presets": {},
     "custom_prompt": DEFAULT_PROMPT,
 }
 

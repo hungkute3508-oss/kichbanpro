@@ -47,7 +47,8 @@ def launch_chrome_with_debug(port: int = 9222, log_cb: Optional[Callable[[str], 
             log_cb("Không tìm thấy Chrome trên máy tính.")
         return False
 
-    profile_dir = Path(os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\DebugProfile"))
+    profile_name = "DebugProfile" if port == 9222 else f"DebugProfile_{port}"
+    profile_dir = Path(os.path.expandvars(rf"%LOCALAPPDATA%\Google\Chrome\{profile_name}"))
     profile_dir.mkdir(parents=True, exist_ok=True)
 
     if log_cb:

@@ -447,11 +447,13 @@ class WorkerThread(QThread):
         subdivide_niche: bool = False,
         auto_clean_other: bool = False,
         filter_large_text: bool = True,
+        chrome_ports: Optional[List[int]] = None,
     ):
         super().__init__()
         self.tasks = tasks
         self.mode = mode
         self.chrome_port = chrome_port
+        self.chrome_ports = chrome_ports if chrome_ports else [chrome_port]
         self.api_key = api_key
         self.model_name = model_name
         self.media_mode = media_mode
@@ -487,11 +489,12 @@ class WorkerThread(QThread):
         self._is_paused = False
         self._pause_event.set()
 
-    def _process_one_task(self, task_idx: int, task: dict, worker_mode: str, channel_label: str) -> bool:
+    def _process_one_task(self, task_idx: int, task: dict, worker_mode: str, channel_label: str, port_override: Optional[int] = None) -> bool:
         """Xử lý 1 video trên kênh AI chỉ định. Trả về False nếu kênh cần dừng do hết hạn mức/hủy."""
         row = task["row"]
         video_path = task["video_path"]
         filename = os.path.basename(video_path)
+        use_port = port_override or self.chrome_port
 
         self.log_signal.emit(f"\n=======================================================")
         self.log_signal.emit(f"🎬 [{channel_label}] BẮT ĐẦU XỬ LÝ [{task_idx + 1}/{len(self.tasks)}]: {filename}")
@@ -507,7 +510,7 @@ class WorkerThread(QThread):
             result = process_single_video(
                 video_path=video_path,
                 mode=worker_mode,
-                chrome_port=self.chrome_port,
+                chrome_port=use_port,
                 api_key=self.api_key,
                 model_name=self.model_name,
                 media_mode=self.media_mode,
@@ -589,12 +592,13 @@ class WorkerThread(QThread):
         return self.is_running
 
     def run(self):
-        if self.mode == "parallel":
+        ports = self.chrome_ports or [self.chrome_port]
+        if self.mode in ("chrome", "muse", "parallel") and (self.mode == "parallel" or len(ports) > 1):
             task_queue: queue.Queue = queue.Queue()
             for task_idx, task in enumerate(self.tasks):
                 task_queue.put((task_idx, task))
 
-            def worker_loop(worker_mode: str, channel_label: str):
+            def worker_loop(worker_mode: str, channel_label: str, port_num: int):
                 while self.is_running:
                     if not self._wait_if_paused():
                         break
@@ -603,19 +607,28 @@ class WorkerThread(QThread):
                     except queue.Empty:
                         break
                     try:
-                        keep_going = self._process_one_task(task_idx, task, worker_mode, channel_label)
+                        keep_going = self._process_one_task(task_idx, task, worker_mode, channel_label, port_override=port_num)
                         if not keep_going:
                             break
                     finally:
                         task_queue.task_done()
 
-            self.log_signal.emit("⚡ KHỞI ĐỘNG CHẾ ĐỘ SONG SONG: [Gemini] + [Muse AI] cùng lấy video từ hàng đợi...")
-            t_gemini = threading.Thread(target=worker_loop, args=("chrome", "Gemini"), daemon=True)
-            t_muse = threading.Thread(target=worker_loop, args=("muse", "Muse AI"), daemon=True)
-            t_gemini.start()
-            t_muse.start()
-            t_gemini.join()
-            t_muse.join()
+            workers = []
+            for p_num in ports:
+                if self.mode in ("chrome", "parallel"):
+                    workers.append(("chrome", f"Gemini:{p_num}", p_num))
+                if self.mode in ("muse", "parallel"):
+                    workers.append(("muse", f"Muse:{p_num}", p_num))
+
+            labels = ", ".join(w[1] for w in workers)
+            self.log_signal.emit(f"⚡ KHỞI ĐỘNG {len(workers)} LUỒNG SONG SONG: [{labels}]...")
+            threads = []
+            for w_mode, w_label, p_num in workers:
+                t = threading.Thread(target=worker_loop, args=(w_mode, w_label, p_num), daemon=True)
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
         else:
             channel_label = {"chrome": "Gemini", "muse": "Muse AI", "api": "Gemini API"}.get(self.mode, self.mode)
             for task_idx, task in enumerate(self.tasks):
@@ -805,10 +818,13 @@ class MainWindow(QMainWindow):
         chrome_panel_layout.setSpacing(10)
 
         lbl_port = QLabel("Cổng Debug:")
-        self.port_input = QLineEdit(str(self.config.get("chrome_port", 9222)))
-        self.port_input.setFixedWidth(70)
+        saved_ports_str = self.config.get("chrome_ports") or str(self.config.get("chrome_port", 9222))
+        self.port_input = QLineEdit(saved_ports_str)
+        self.port_input.setFixedWidth(150)
+        self.port_input.setPlaceholderText("9222, 9223, 9224")
+        self.port_input.setToolTip("Nhập 1 hoặc nhiều cổng cách nhau bởi dấu phẩy (VD: 9222, 9223, 9224) để chạy song song nhiều cửa sổ Chrome")
 
-        self.btn_launch_chrome = QPushButton("🚀 Mở Chrome Debug (Port 9222)")
+        self.btn_launch_chrome = QPushButton("🚀 Mở Chrome Debug")
         self.btn_launch_chrome.setObjectName("chromeBtn")
         self.btn_launch_chrome.clicked.connect(self.launch_chrome_clicked)
 
@@ -986,7 +1002,11 @@ class MainWindow(QMainWindow):
         preset_bar.addWidget(btn_reset_prompt)
 
         self.prompt_edit = QTextEdit()
-        self.prompt_edit.setText(self.config.get("custom_prompt", DEFAULT_PROMPT))
+        saved_preset = self.config.get("prompt_preset", "")
+        if saved_preset in PROMPT_PRESETS:
+            self.prompt_edit.setText(PROMPT_PRESETS[saved_preset])
+        else:
+            self.prompt_edit.setText(self.config.get("custom_prompt", DEFAULT_PROMPT))
         self.prompt_edit.setStyleSheet("font-family: Consolas, monospace; font-size: 12px;")
 
         p_layout.addLayout(preset_bar)
@@ -1390,43 +1410,62 @@ class MainWindow(QMainWindow):
         self.chrome_panel.setVisible(uses_chrome)
         self.api_panel.setVisible(not uses_chrome)
 
+    def _parse_chrome_ports(self) -> List[int]:
+        raw = (self.port_input.text() or "").strip()
+        ports = []
+        for part in raw.replace(";", ",").split(","):
+            part = part.strip()
+            if part.isdigit():
+                p = int(part)
+                if 1024 <= p <= 65535 and p not in ports:
+                    ports.append(p)
+        return ports or [9222]
+
     def check_chrome_status(self):
-        try:
-            port = int(self.port_input.text().strip() or "9222")
-        except ValueError:
-            port = 9222
-        if is_port_open(port):
-            self.lbl_chrome_status.setText(f"✔ Đã kết nối Chrome Port {port}")
+        ports = self._parse_chrome_ports()
+        open_ports = [str(p) for p in ports if is_port_open(p)]
+        if len(open_ports) == len(ports):
+            self.lbl_chrome_status.setText(f"✔ Đã kết nối: {', '.join(open_ports)}")
             self.lbl_chrome_status.setStyleSheet("color: #4ade80; font-weight: bold;")
+        elif open_ports:
+            closed = [str(p) for p in ports if str(p) not in open_ports]
+            self.lbl_chrome_status.setText(f"⚠ Mở: {', '.join(open_ports)} | Chưa mở: {', '.join(closed)}")
+            self.lbl_chrome_status.setStyleSheet("color: #fbbf24; font-weight: bold;")
         else:
-            self.lbl_chrome_status.setText(f"✘ Chưa kết nối Chrome (Port {port})")
+            self.lbl_chrome_status.setText(f"✘ Chưa kết nối Chrome ({', '.join(map(str, ports))})")
             self.lbl_chrome_status.setStyleSheet("color: #f87171; font-weight: bold;")
 
     def launch_chrome_clicked(self):
-        try:
-            port = int(self.port_input.text().strip() or "9222")
-        except ValueError:
-            port = 9222
-        self.append_log(f"Đang mở Chrome với Remote Debugging Port {port}...")
+        ports = self._parse_chrome_ports()
+        self.append_log(f"Đang mở Chrome Debug tại các cổng: {', '.join(map(str, ports))}...")
 
         def log_cb(m):
             self.append_log(m)
 
-        ok = launch_chrome_with_debug(port=port, log_cb=log_cb)
+        opened = []
+        failed = []
+        for port in ports:
+            if is_port_open(port):
+                opened.append(str(port))
+                continue
+            if launch_chrome_with_debug(port=port, log_cb=log_cb):
+                opened.append(str(port))
+            else:
+                failed.append(str(port))
+
         self.check_chrome_status()
-        if ok:
+        if not failed:
             QMessageBox.information(
                 self,
                 "Chrome Sẵn Sàng",
-                f"Đã mở Chrome tại cổng {port}.\n"
-                "Hãy đăng nhập tài khoản Google và mở sẵn tab Gemini trên trình duyệt vừa mở nhé!",
+                f"Đã mở Chrome tại cổng: {', '.join(opened)}.\n"
+                "Hãy đăng nhập sẵn Gemini / Muse AI trên các cửa sổ Chrome vừa mở nhé!",
             )
         else:
             QMessageBox.warning(
                 self,
-                "Không thể mở Chrome",
-                f"Không thể khởi động Chrome tự động tại cổng {port}.\n"
-                "Bạn có thể chạy file 'start_chrome_debug.bat' trên máy tính.",
+                "Không thể mở hết Chrome",
+                f"Mở được: {', '.join(opened) or 'Không có'}\nKhông mở được: {', '.join(failed)}",
             )
 
     def dragEnterEvent(self, event):
@@ -1461,10 +1500,9 @@ class MainWindow(QMainWindow):
 
     def save_settings(self):
         self.config["mode"] = self._selected_mode()
-        try:
-            self.config["chrome_port"] = int(self.port_input.text().strip() or "9222")
-        except ValueError:
-            self.config["chrome_port"] = 9222
+        ports = self._parse_chrome_ports()
+        self.config["chrome_port"] = ports[0]
+        self.config["chrome_ports"] = ", ".join(map(str, ports))
         self.config["api_key"] = self.api_input.text().strip()
         self.config["model"] = self.model_combo.currentText()
         self.config["media_mode"] = "video" if self.radio_media_video.isChecked() else "audio"
@@ -1624,11 +1662,8 @@ class MainWindow(QMainWindow):
 
     def start_processing(self):
         mode = self._selected_mode()
-
-        try:
-            chrome_port = int(self.port_input.text().strip() or "9222")
-        except ValueError:
-            chrome_port = 9222
+        ports = self._parse_chrome_ports()
+        chrome_port = ports[0]
 
         api_key = self.api_input.text().strip()
 
@@ -1638,11 +1673,12 @@ class MainWindow(QMainWindow):
             return
 
         if mode in ("chrome", "muse", "parallel"):
-            if not is_port_open(chrome_port):
+            open_ports = [p for p in ports if is_port_open(p)]
+            if not open_ports:
                 reply = QMessageBox.question(
                     self,
                     "Chrome Chưa Mở Cổng Debug",
-                    f"Cổng Chrome Remote Debugging ({chrome_port}) chưa mở.\n"
+                    f"Các cổng Chrome ({', '.join(map(str, ports))}) chưa mở.\n"
                     "Bạn có muốn công cụ tự động khởi động Chrome ở chế độ debug ngay bây giờ không?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 )
@@ -1650,6 +1686,11 @@ class MainWindow(QMainWindow):
                     self.launch_chrome_clicked()
                 else:
                     return
+                open_ports = [p for p in ports if is_port_open(p)]
+                if not open_ports:
+                    return
+            ports = open_ports
+            chrome_port = ports[0]
 
         if self.table.rowCount() == 0:
             QMessageBox.information(self, "Danh sách rỗng", "Vui lòng thêm ít nhất 1 video để xử lý!")
@@ -1658,6 +1699,7 @@ class MainWindow(QMainWindow):
         # Lưu cài đặt
         self.config["mode"] = mode
         self.config["chrome_port"] = chrome_port
+        self.config["chrome_ports"] = self.port_input.text().strip()
         self.config["api_key"] = api_key
         self.model_combo_text = self.model_combo.currentText()
         self.config["model"] = self.model_combo_text
@@ -1719,6 +1761,7 @@ class MainWindow(QMainWindow):
             subdivide_niche=self.chk_subniche.isChecked(),
             auto_clean_other=self.chk_auto_clean.isChecked(),
             filter_large_text=self.chk_filter_large_text.isChecked(),
+            chrome_ports=ports,
         )
 
         self.worker.log_signal.connect(self.append_log)

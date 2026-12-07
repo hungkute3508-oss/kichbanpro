@@ -139,10 +139,12 @@ def _build_topic_preset(topic_role: str, topic_rules: str) -> str:
 PROMPT_PRESETS = {
     "🤖 Tự động nhận diện (Đa chủ đề)": DEFAULT_PROMPT,
     "🛍 Review & Bán Hàng (TikTok / Shopee)": _build_topic_preset(
-        "REVIEW & BÁN HÀNG CHUYỂN ĐỔI CAO",
-        "- Tập trung tối đa vào nỗi đau người mua, tính năng ăn tiền, trải nghiệm thực tế và lý do đáng xuống tiền.\n"
-        "- Cuối [SRT] và trong [COMMENT] luôn điều hướng mạnh mẽ sang giỏ hàng / link sản phẩm để chốt đơn.\n"
-        "- ⏱ TỐC ĐỘ ĐỌC RIÊNG CHO REVIEW (VBEE 1.1x ~4.2 - 4.5 TỪ/GIÂY): Phải viết đủ dày (2s: 8-9 từ | 3s: 12-14 từ | 4s: 16-18 từ | 5s: 20-22 từ), khoảng nghỉ giữa các dòng chỉ 0.05-0.15s để đọc liên tục liền mạch từ 00:00:00 đến hết video.",
+        "REVIEW & BÁN HÀNG TỰ NHIÊN NHƯ NGƯỜI VIỆT CHIA SẺ THẬT",
+        "- NGÔN TỪ THÔNG DỤNG, ĐỜI THƯỜNG, DỄ HIỂU 100%: Viết như người Việt bình thường đang cầm máy quay chia sẻ thật với bạn bè/người quen (có chủ ngữ, vị ngữ, từ nối tự nhiên). TUYỆT ĐỐI CẤM văn phong quảng cáo sáo rỗng ('siêu phẩm', 'tối ưu hóa', 'nâng tầm trải nghiệm', 'giải pháp hoàn hảo', 'đẳng cấp', 'sở hữu ngay').\n"
+        "- ❌ CẤM TUYỆT ĐỐI VĂN VẦN / LIỆT KÊ KIỂU 'X LÀ Y, Z LÀ W' (vd: 'Cảo đen là cắm, hai chấu là ôm, ren là cắn, vặn là chặt...'). Phải viết thành câu nói chuyện bình thường có đầu có đuôi!\n"
+        "- BÁM SÁT VIDEO NHƯNG KHÔNG DẬP KHUÔN: Kể lại đúng những gì đang diễn ra trong clip một cách tự nhiên, linh hoạt; mỗi video biến hóa cách mở đầu và chuyển ý khác nhau.\n"
+        "- Cuối [SRT] và trong [COMMENT] chốt đơn nhẹ nhàng, thật lòng, điều hướng sang giỏ hàng / link sản phẩm.\n"
+        "- ⏱ CÁCH CHIA DÒNG CHO REVIEW: Mỗi dòng SRT PHẢI là 1 câu nói hoàn chỉnh dài 3 – 6 giây (12 – 22 từ/dòng), độ dài dài-ngắn xen kẽ linh hoạt, nghỉ giữa các dòng 0.15–0.25s, tốc độ đọc tự nhiên (~3.5 - 4.0 từ/giây).",
     ),
     "🌱 Chăm Sóc Cây Cảnh, Hoa Cỏ & Làm Vườn": _build_topic_preset(
         "CHĂM SÓC CÂY CẢNH, HOA CỎ & LÀM VƯỜN",
@@ -1164,18 +1166,18 @@ def process_single_video(
 
     base_prompt = custom_prompt or DEFAULT_PROMPT
     if dur_sec > 0:
-        is_review_fast_pace = ("REVIEW & BÁN HÀNG CHUYỂN ĐỔI CAO" in base_prompt)
+        is_review_fast_pace = ("REVIEW & BÁN HÀNG" in base_prompt)
         filter_note = (
             " (Đang BẬT lọc REJECT_FOREIGN_TEXT với tiêu đề to/chú thích ngoại ngữ; phụ đề nhỏ ở đáy màn hình vẫn hợp lệ)."
             if filter_large_text
             else " (Đang TẮT lọc chữ ngoại ngữ)."
         )
         if is_review_fast_pace:
-            min_words = max(15, int(dur_sec * 4.1))
-            max_words = max(20, int(dur_sec * 4.5))
+            min_words = max(15, int(dur_sec * 3.5))
+            max_words = max(20, int(dur_sec * 4.0))
             duration_header = (
-                f"⏱ THỜI LƯỢNG VIDEO: {dur_str} ({int(dur_sec)} giây) | GIỌNG ĐỌC: Vbee Ngọc Huyền 1.1x (~4.3 từ/giây). "
-                f"Hãy tính toán viết [SRT] đạt tổng khoảng {min_words}–{max_words} từ, nối sát nhau (nghỉ giữa các dòng chỉ 0.05–0.15s) để đọc liên tục xuyên suốt từ 00:00:00 đến ~{dur_str}.{filter_note}\n\n"
+                f"⏱ THỜI LƯỢNG VIDEO: {dur_str} ({int(dur_sec)} giây) | GIỌNG ĐỌC: Vbee Ngọc Huyền 1.1x (~3.7 từ/giây). "
+                f"Viết [SRT] khoảng {min_words}–{max_words} từ thành các câu nói chuyện tự nhiên hoàn chỉnh (3–6 giây/dòng, nghỉ giữa các dòng 0.15–0.25s), phủ kín từ 00:00:00 đến ~{dur_str}.{filter_note}\n\n"
             )
         else:
             duration_header = (

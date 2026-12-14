@@ -1058,7 +1058,8 @@ def transcribe_via_chrome(
     max_retries: int = 2,
     force_fresh_tab: bool = False,
     is_cancelled: Optional[Callable[[], bool]] = None,
-) -> Tuple[str, str, str, str, str, str, str, str, str]:
+    return_raw_response: bool = False,
+) -> Tuple[str, str, str, str, str, str, str, str, str] | str:
     """
     Toàn bộ quy trình điều khiển Chrome:
     1. Kết nối qua Playwright CDP tới port 9222
@@ -1131,6 +1132,11 @@ def transcribe_via_chrome(
                     log_cb=log_cb,
                     is_cancelled=is_cancelled,
                 )
+
+                if return_raw_response:
+                    if not response_text or not response_text.strip():
+                        raise RuntimeError("Gemini không trả về kết luận cho bộ lọc chữ ngoại ngữ.")
+                    return response_text
 
                 if log_cb:
                     log_cb("Đang phân tích cú pháp tiêu đề và nội dung SRT...")

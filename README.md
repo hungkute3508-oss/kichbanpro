@@ -28,6 +28,9 @@ Công cụ tự động hóa toàn diện quy trình bóc băng âm thanh, tạo
    - Đổi tên file video và lưu file `.srt` tương ứng.
 4. **Giao diện trực quan**:
    - Kéo thả video, hàng đợi xử lý nhiều video, thanh tiến trình, xem trước phụ đề.
+5. **Lọc tiêu đề/chú thích ngoại ngữ**:
+   - Khi bật bộ lọc, AI xem clip chuyển động 20 giây đầu trích từ video gốc (không dùng thumbnail), đặc biệt chú ý chữ xuất hiện từ giây 5–20.
+   - Chỉ chuyển video vào Thùng rác khi xác nhận rõ tiêu đề/banner hoặc chú thích ngoại ngữ nổi bật; nếu không chắc chắn thì giữ video. Phụ đề lời thoại nhỏ ở đáy màn hình không bị loại.
 
 ---
 

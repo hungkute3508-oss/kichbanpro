@@ -983,6 +983,7 @@ class MainWindow(QMainWindow):
         preset_lbl = QLabel("🎯 Chủ đề Prompt:")
         preset_lbl.setStyleSheet("font-weight: bold; color: #38bdf8;")
         self.prompt_preset_combo = QComboBox()
+        self.prompt_preset_combo.setToolTip("Preset được lưu ngay khi chọn để Codex dùng cho kịch bản và thumbnail.")
         self._populate_preset_combo()
         self.prompt_preset_combo.currentTextChanged.connect(self.on_preset_changed)
 
@@ -1071,7 +1072,7 @@ class MainWindow(QMainWindow):
 
         self.chk_filter_large_text = QCheckBox("🚫 Lọc tiêu đề/chú thích ngoại ngữ")
         self.chk_filter_large_text.setChecked(self.config.get("filter_large_text", True))
-        self.chk_filter_large_text.setToolTip("Tự động bỏ qua video có tiêu đề chữ to hoặc chú thích/nhãn giải thích tiếng nước ngoài chèn nổi bật trên màn hình (vẫn giữ lại video nếu chỉ có phụ đề lời thoại nhỏ ở đáy màn hình).")
+        self.chk_filter_large_text.setToolTip("AI xem clip chuyển động 20 giây đầu trích từ video gốc (không dùng thumbnail), chú ý cả chữ xuất hiện từ giây 5–20. Chỉ chuyển video vào Thùng rác khi xác nhận rõ tiêu đề/banner hoặc chú thích ngoại ngữ nổi bật; phụ đề lời thoại nhỏ ở đáy màn hình vẫn được giữ.")
 
         self.chk_keep_audio = QCheckBox("Giữ lại mp3 tạm")
         self.chk_keep_audio.setChecked(self.config.get("keep_temp_audio", False))
@@ -1547,6 +1548,8 @@ class MainWindow(QMainWindow):
             if name in custom_map:
                 self.prompt_edit.setText(custom_map[name])
         self.config["prompt_preset"] = name
+        self.config["custom_prompt"] = self.prompt_edit.toPlainText().strip()
+        save_config(self.config)
 
     def reset_current_preset_prompt(self):
         name = self.prompt_preset_combo.currentText()
@@ -1554,6 +1557,9 @@ class MainWindow(QMainWindow):
             self.prompt_edit.setText(PROMPT_PRESETS[name])
         else:
             self.prompt_edit.setText(DEFAULT_PROMPT)
+        self.config["prompt_preset"] = name
+        self.config["custom_prompt"] = self.prompt_edit.toPlainText().strip()
+        save_config(self.config)
 
     def save_new_preset(self):
         name, ok = QInputDialog.getText(self, "Lưu Preset Prompt Mới", "Nhập tên chủ đề Preset (vd: Thú cưng, Nấu ăn):")

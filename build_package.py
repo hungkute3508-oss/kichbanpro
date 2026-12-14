@@ -126,7 +126,7 @@ III. CÁC TÍNH NĂNG MỚI ĐƯỢC TỐI ƯU SẴN:
    2. Bộ 3 tiêu chí tự động lọc & xóa video khỏi thư mục tổng:
       - Tự động xóa video KHÔNG PHẢI nội dung review, giới thiệu, hướng dẫn, trải nghiệm sản phẩm hoặc mẹo vặt.
       - Tự động xóa video CÓ DÍNH WATERMARK, ID Douyin/TikTok, logo kênh của tác giả.
-      - Tự động xóa video CÓ TIÊU ĐỀ TO / CHÚ THÍCH NGOẠI NGỮ nổi bật trên màn hình (chỉ có phụ đề lời thoại nhỏ ở đáy màn hình thì vẫn giữ lại bình thường).
+      - Khi bật bộ lọc, AI kiểm tra clip chuyển động 20 giây đầu trích từ video gốc (không dùng thumbnail), chú ý chữ xuất hiện từ giây 5–20; chỉ chuyển vào Thùng rác khi xác nhận rõ tiêu đề/banner hoặc chú thích ngoại ngữ nổi bật. Nếu không chắc chắn thì giữ video; phụ đề lời thoại nhỏ ở đáy màn hình vẫn hợp lệ.
       (Chấp nhận cả video có khuôn mặt người xuất hiện lẫn video chỉ quay bàn tay thao tác).
    3. Văn phong Reviewer TikTok / Shopee Video thuần Việt:
       - Xóa sạch mùi dịch thô cứng, dịch máy móc hoặc từ ngữ Hán Việt gượng gạo.

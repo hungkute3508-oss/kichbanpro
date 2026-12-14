@@ -498,7 +498,8 @@ def transcribe_via_muse(
     generate_thumbnail_image: bool = True,
     ref_image_path: Optional[str] = None,
     is_cancelled: Optional[Callable[[], bool]] = None,
-) -> Tuple[str, str, str, str, str, str, str, str, str, Optional[str]]:
+    return_raw_response: bool = False,
+) -> Tuple[str, str, str, str, str, str, str, str, str, Optional[str]] | str:
     """
     Điều khiển Muse AI trên Chrome Debug để xử lý 1 video và trả về:
     (title, srt_content, product_name, category, niche, comment_text, thumbnail_text, products_search_text, thumb_image_temp_path)
@@ -547,6 +548,10 @@ def transcribe_via_muse(
                     is_cancelled=is_cancelled,
                     wait_for_image=generate_thumbnail_image,
                 )
+                if return_raw_response:
+                    if not response_text or not response_text.strip():
+                        raise RuntimeError("Muse AI không trả về kết luận cho bộ lọc chữ ngoại ngữ.")
+                    return response_text
                 media_name = Path(target_media).name
                 parsed = parse_gemini_response(response_text, media_name=media_name)
                 return (*parsed, thumb_tmp)
